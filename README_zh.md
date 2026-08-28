@@ -46,10 +46,6 @@ BroRL 将这些边界显式拆开：
 ## 核心特性
 
 - **分布式 Agentic GRPO**：基于 slime `train_async.py`、Megatron 和 SGLang。
-- **精确 token 采集**：直接记录 SGLang 实际请求和响应对应的 token IDs、逐 token
-  logprobs 和 loss masks。
-- **多提供方请求归一化**：支持 OpenAI Chat、OpenAI Responses、Anthropic 和
-  Google 风格请求。
 - **可靠双平面传输**：rollout 控制与模型回调、最终结果传输相互独立。
 - **持久化 callback relay**：使用 `submit/query/ack`、显式幂等键和 SQLite
   `/rl/complete` outbox。
