@@ -1,0 +1,65 @@
+# Python and test caches
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local environments and secrets
+.env
+.env.*
+!.env.example
+.venv/
+.venv*/
+venv/
+env/
+*.pem
+*.key
+*.p12
+
+# Runtime state and logs
+*.log
+*.pid
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+**/logs/
+**/state/
+**/dump/
+**/dumps/
+**/outputs/
+**/roll_harbor_runs/
+
+# Training and model artifacts
+*.pt
+*.pth
+*.ckpt
+*.distcp
+events.out.tfevents*
+**/checkpoints/
+**/weights/
+
+# Task data, manifests, and image archives
+*.jsonl
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+**/dataset/
+**/datasets/
+**/dataset2.1/
+**/dataset_tmax_*/
+**/manifests/
+**/docker_images/
+
+# Local debug material
+**/debug/
+**/debugs/
+**/debug_log/
+**/debug_logs/
+
