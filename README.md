@@ -60,10 +60,6 @@ delivery. BroRL makes those boundaries explicit:
 
 - **Distributed agentic GRPO** built on slime `train_async.py`, Megatron and
   SGLang.
-- **Exact token capture** from the actual SGLang request/response path,
-  including token IDs, per-token log probabilities and loss masks.
-- **Multi-provider request normalization** for OpenAI Chat, OpenAI Responses,
-  Anthropic and Google-style requests.
 - **Reliable two-plane transport** with rollout control separated from model
   callbacks and terminal-result delivery.
 - **Durable callback relay** using `submit/query/ack`, explicit idempotency and
@@ -83,9 +79,6 @@ delivery. BroRL makes those boundaries explicit:
 
 ![BroRL system architecture](docs/brorl/figures/system_architecture.svg)
 
-The diagram intentionally presents workflow and ownership boundaries only.
-Deployment addresses, ports, capacities, paths and credentials are supplied by
-the environment and are not embedded in the figure.
 
 ### Control path
 
