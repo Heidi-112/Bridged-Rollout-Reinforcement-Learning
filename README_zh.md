@@ -65,8 +65,6 @@ BroRL 将这些边界显式拆开：
 
 ![BroRL 系统架构](docs/brorl/figures/system_architecture_zh.svg)
 
-该图只表达工作流和组件职责边界。部署地址、端口、容量、路径和凭据均由运行环境提供，
-不会写入架构图。
 
 ### 控制链路
 
