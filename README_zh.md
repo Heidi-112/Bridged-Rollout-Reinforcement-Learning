@@ -27,6 +27,7 @@ token 级训练数据精确、长请求回调可靠、rollout 并发有界，以
 - [快速开始](#快速开始mock-callback-chain)
 - [部署配置](#部署配置)
 - [训练示例](#训练示例)
+- [参考实验结果](#参考实验结果)
 - [正确性不变量](#正确性不变量)
 - [项目状态](#项目状态)
 
@@ -302,6 +303,10 @@ python examples/ROLL_harbor_server_docker_enhence/tests/phase_gate_unit_test.py
 
 所有地址、路径和凭据都必须由部署环境提供，不要硬编码在源码中，也不要提交到 Git。
 
+跨主机的完整启动顺序、环境变量契约和健康检查见
+[链路启动指南](docs/DEPLOYMENT_zh.md)。指南只使用占位符；服务启动和镜像准入应在训练前
+一次完成，不能在 rollout 循环中重复执行。
+
 ```bash
 # 通用根目录
 export SLIME_DIR=/path/to/slime
@@ -312,7 +317,8 @@ export CHECKPOINT_ROOT=/path/to/checkpoints
 
 # Rollout 控制平面
 export BRO_CONNECTIVITY_MODE=relay
-export BRO_TUNNEL_B_FETCH_URL="http://${CONTROL_RELAY_HOST}:8097/fetch"
+# 该变量历史名称虽含 FETCH，但应填写 relay 基础 URL；RollClient 会自行追加 /fetch。
+export BRO_TUNNEL_B_FETCH_URL="https://control-relay.example.invalid"
 
 # 模型回调平面
 export BRO_ROLL_AGENT_ACCESS_MODE=relay_proxy
@@ -405,6 +411,45 @@ perf/wait_time_ratio
 
 Selected-group reward 与 all-candidate reward 必须分开解释：动态采样会主动改变训练分布。
 评估模型真实能力时，应优先使用固定评测集或无偏的 all-candidate 指标。
+
+## 参考实验结果
+
+仓库包含一次 95-step 参考训练的脱敏聚合指标，用于展示 reward 口径、动态采样诊断、超时
+处理和优化稳定性；它不是固定评测 benchmark。
+
+### Reward 恢复趋势
+
+![全候选 trajectory reward 趋势](docs/results/reward_trend_zoomed.png)
+
+全候选 trajectory reward 先下降后恢复：step 10-19 的原始均值为 `0.146`，step 80-94
+上升到 `0.264`，绝对提升 `0.118`，即 11.8 个百分点。下半图使用明确标注的非零
+y 轴突出趋势，上半图保留从零开始的完整尺度和全部原始观测。
+
+### Reward 层次
+
+![候选与训练样本的奖励层次](docs/results/reward_hierarchy.png)
+
+该图分别展示全部候选 trajectory、全部候选 group、选中训练 group 和 turn 加权 sample。
+动态采样会主动抬高 selected 曲线，因此不能把它们解释为无偏任务通过率。
+
+### GRPO 训练信号
+
+![Reward 变换与 advantage 统计](docs/results/reward_training_signal.png)
+
+环境返回的原始 reward 被转换为组内相对优化信号；在当前观测区间内，advantage 保持
+中心化且尺度有限。
+
+### 动态采样诊断
+
+![动态采样、拒绝原因与超时诊断](docs/results/dynamic_sampling_diagnostics.png)
+
+四个面板展示候选 group 消耗、keep ratio、拒绝原因和终态分布。Infrastructure-aborted
+group 不进入最终训练 batch；存在可训练 turn 的 AgentTimeout 样本按显式策略保留为
+reward `0`。
+
+恢复边界、指标定义、聚合 CSV 和解释限制见
+[参考实验说明](docs/results/README_zh.md)，其中还包含优化与效率图。公开仓库不包含原始日志、
+TensorBoard event、轨迹、checkpoint 和任务数据。
 
 ## 正确性不变量
 

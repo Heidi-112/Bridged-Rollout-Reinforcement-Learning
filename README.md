@@ -39,6 +39,7 @@ token 级轨迹采集和参数更新，与远程 ROLL 主机上的 Agent、任�
 - [Quick Start](#quick-start-mock-callback-chain)
 - [Deployment Configuration](#deployment-configuration)
 - [Training Example](#training-example)
+- [Reference Results](#reference-results)
 - [Correctness Invariants](#correctness-invariants)
 - [Project Status](#project-status)
 
@@ -334,6 +335,11 @@ python examples/ROLL_harbor_server_docker_enhence/tests/phase_gate_unit_test.py
 All addresses, paths and credentials must be supplied by the deployment. Do not
 hard-code them in source files or commit them to Git.
 
+The complete cross-host startup sequence, environment contract and health
+checks are documented in the [Chain Startup Guide](docs/DEPLOYMENT.md). The
+guide uses placeholders only; service startup and image admission are completed
+once before training and are not repeated in the rollout loop.
+
 ```bash
 # Common roots
 export SLIME_DIR=/path/to/slime
@@ -344,7 +350,8 @@ export CHECKPOINT_ROOT=/path/to/checkpoints
 
 # Rollout control plane
 export BRO_CONNECTIVITY_MODE=relay
-export BRO_TUNNEL_B_FETCH_URL="http://${CONTROL_RELAY_HOST}:8097/fetch"
+# Historical variable name: provide the relay base URL; RollClient appends /fetch.
+export BRO_TUNNEL_B_FETCH_URL="https://control-relay.example.invalid"
 
 # Model callback plane
 export BRO_ROLL_AGENT_ACCESS_MODE=relay_proxy
@@ -439,6 +446,52 @@ perf/wait_time_ratio
 Interpret selected-group reward separately from all-candidate reward: dynamic
 sampling intentionally changes the training distribution. For model capability,
 prefer a fixed evaluation set or unbiased all-candidate metrics.
+
+## Reference Results
+
+The repository includes privacy-screened aggregate metrics from one 95-step
+reference run. These results demonstrate reward accounting, dynamic-sampling
+diagnostics, timeout handling and optimization stability; they are not a fixed
+evaluation benchmark.
+
+### Reward recovery
+
+![All-candidate trajectory reward trend](docs/results/reward_trend_zoomed.png)
+
+All-candidate trajectory reward first declined and then recovered. Its raw mean
+increased from `0.146` over steps 10-19 to `0.264` over steps 80-94, an
+absolute gain of `0.118` (11.8 percentage points). The lower panel uses an
+explicitly labeled nonzero y-axis to make the trend visible; the upper panel
+retains the full scale and every raw observation.
+
+### Reward hierarchy
+
+![Reward hierarchy across candidate and selected samples](docs/results/reward_hierarchy.png)
+
+The figure separates all candidate trajectories and groups from selected
+training groups and turn-weighted samples. The selected curves are elevated by
+dynamic sampling and therefore must not be interpreted as unbiased pass rates.
+
+### GRPO training signal
+
+![Reward transformation and advantage statistics](docs/results/reward_training_signal.png)
+
+Raw environment reward is converted into the group-relative optimization
+signal. Advantages remain centered and finite across the observed run.
+
+### Dynamic-sampling diagnostics
+
+![Dynamic sampling, rejection and timeout diagnostics](docs/results/dynamic_sampling_diagnostics.png)
+
+The diagnostic panels show candidate demand, keep ratio, rejection causes and
+terminal outcomes. Infrastructure-aborted groups are excluded from the final
+batch, while AgentTimeout samples with trainable turns follow the explicit
+zero-reward policy.
+
+See the [reference-run notes and aggregate CSV](docs/results/README.md) for the
+resume boundary, optimization/efficiency figure, metric definitions and
+interpretation limits. Raw logs, TensorBoard event files, trajectories,
+checkpoints and task data are not part of the public repository.
 
 ## Correctness Invariants
 
