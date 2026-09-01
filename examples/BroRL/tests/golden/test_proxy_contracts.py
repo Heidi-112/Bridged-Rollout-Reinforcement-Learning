@@ -78,6 +78,7 @@ async def _blocking_fake_sglang_app(entered: asyncio.Event, release: asyncio.Eve
 async def _proxy(sglang_url: str) -> BroProxyServer:
     os.environ["BRO_CONNECTIVITY_MODE"] = "direct"
     os.environ["BRO_ROLL_AGENT_ACCESS_MODE"] = "direct_proxy"
+    os.environ["BRO_ROLL_ADDRS"] = "http://roll.example.invalid"
     os.environ["BRO_SGLANG_URL"] = sglang_url
     cfg = BroConfig.from_env(None)
     proxy = BroProxyServer(cfg=cfg, tokenizer=TinyTokenizer())

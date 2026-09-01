@@ -37,7 +37,8 @@ class MockLocalProxy(BaseHTTPRequestHandler):
         body = self._read_json()
         if self.path == "/session/configure":
             assert body["session_api_key"] == "smoke-key"
-            assert body["relay_session_id"] == "relay-smoke-harbor"
+            assert body["backend_mode"] == "direct"
+            assert body["bro_base_url"] == "http://broproxy.example.invalid"
             MockLocalProxy.configured.set()
             MockLocalProxy.seen.append({"path": self.path, "body": body})
             self._send({"ok": True})
@@ -59,6 +60,12 @@ class MockLocalProxy(BaseHTTPRequestHandler):
             MockLocalProxy.seen.append({"path": self.path, "body": body})
             MockLocalProxy.completed.set()
             self._send({"queued": True})
+            return
+
+        if self.path == "/session/close":
+            assert body["session_api_key"] == "smoke-key"
+            MockLocalProxy.seen.append({"path": self.path, "body": body})
+            self._send({"closed": True})
             return
 
         self._send({"error": "not_found"}, status=404)
@@ -149,12 +156,17 @@ if __name__ == "__main__":
             "rollout_id": "smoke-harbor",
             "task_id": "terminal-smoke",
             "timeout_s": 60,
-            "proxy_root_url": "http://bad.invalid",
-            "control_base_url": "http://bad.invalid",
-            "inference_base_urls": {"openai": "http://bad.invalid/v1"},
+            "proxy_root_url": "http://broproxy.example.invalid",
+            "control_base_url": "http://broproxy.example.invalid",
+            "inference_base_urls": {"openai": "http://broproxy.example.invalid/v1"},
             "session_api_key": "smoke-key",
-            "relay_session_id": "relay-smoke-harbor",
             "roll_proxy_required": True,
+            "agent_access_mode": "direct_proxy",
+            "roll_proxy_backend": {
+                "mode": "direct",
+                "bro_base_url": "http://broproxy.example.invalid",
+                "session_api_key": "smoke-key",
+            },
             "idempotency_key": "smoke-harbor:start",
             "rollout_params": {"model": "qwen3-8b", "dataset": "terminal-bench", "agent": "qwen-coder"},
         }
@@ -167,6 +179,7 @@ if __name__ == "__main__":
             "/session/configure",
             "/v1/chat/completions",
             "/rl/complete",
+            "/session/close",
         ]
         print("ok")
     finally:

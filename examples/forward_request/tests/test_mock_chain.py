@@ -405,6 +405,107 @@ async def test_b_failed_task_does_not_block_same_request_retry(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_direct_proxy_routes_model_and_complete_after_session_close(tmp_path, monkeypatch):
+    outbox_path = tmp_path / "direct-outbox.sqlite3"
+    monkeypatch.setenv("ROLL_PROXY_DEFAULT_BACKEND_MODE", "direct")
+    monkeypatch.delenv("ROLL_CALLBACK_RELAY_BASE_URL", raising=False)
+    monkeypatch.setenv("ROLL_PROXY_OUTBOX_DB", str(outbox_path))
+    monkeypatch.setenv("ROLL_PROXY_OUTBOX_INTERVAL_S", "0.05")
+
+    mock_app = mock_brorl_server.create_app()
+    async with _serve(mock_app) as mock_url:
+        roll_app = roll_server.create_app()
+        async with _serve(roll_app) as roll_url:
+            async with aiohttp.ClientSession() as client:
+                configured = await client.post(
+                    f"{roll_url}/session/configure",
+                    json={"backend_mode": "direct", "session_api_key": "sid-direct", "bro_base_url": mock_url},
+                )
+                assert configured.status == 200
+
+                response = await client.post(
+                    f"{roll_url}/v1/chat/completions",
+                    json={"model": "qwen", "messages": [{"role": "user", "content": "hello"}], "stream": False},
+                    headers={"Authorization": "Bearer sid-direct", "Idempotency-Key": "direct-rollout:llm:1"},
+                )
+                assert response.status == 200
+
+                queued = await client.post(
+                    f"{roll_url}/rl/complete",
+                    json={"rollout_id": "direct-rollout", "status": "completed", "reward": 1.0},
+                    headers={"Authorization": "Bearer sid-direct", "Idempotency-Key": "direct-rollout:complete"},
+                )
+                assert queued.status == 200
+                closed = await client.post(f"{roll_url}/session/close", json={"session_api_key": "sid-direct"})
+                assert closed.status == 200
+
+                for _ in range(100):
+                    if mock_app["complete_calls"] == 1:
+                        break
+                    await asyncio.sleep(0.02)
+                assert mock_app["calls"] == 1
+                assert mock_app["complete_calls"] == 1
+                health = await (await client.get(f"{roll_url}/healthz")).json()
+                assert health["default_backend_mode"] == "direct"
+                assert health["configured_routes"] == 0
+                assert health["outbox_pending"] == 0
+
+    assert outbox_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_direct_complete_outbox_survives_proxy_restart(tmp_path, monkeypatch):
+    outbox_path = tmp_path / "restart-outbox.sqlite3"
+    upstream_state = {"available": False, "calls": 0, "keys": []}
+    upstream = web.Application()
+
+    async def complete(req: web.Request) -> web.Response:
+        upstream_state["calls"] += 1
+        upstream_state["keys"].append(req.headers.get("Idempotency-Key"))
+        if not upstream_state["available"]:
+            return web.json_response({"error": "temporary"}, status=503)
+        return web.json_response({"ok": True})
+
+    upstream.router.add_post("/rl/complete", complete)
+    async with _serve(upstream) as upstream_url:
+        monkeypatch.setenv("ROLL_PROXY_DEFAULT_BACKEND_MODE", "direct")
+        monkeypatch.delenv("ROLL_CALLBACK_RELAY_BASE_URL", raising=False)
+        monkeypatch.setenv("ROLL_PROXY_OUTBOX_DB", str(outbox_path))
+        monkeypatch.setenv("ROLL_PROXY_OUTBOX_INTERVAL_S", "0.01")
+
+        first_app = roll_server.create_app()
+        async with _serve(first_app) as first_url:
+            async with aiohttp.ClientSession() as client:
+                configured = await client.post(
+                    f"{first_url}/session/configure",
+                    json={"backend_mode": "direct", "session_api_key": "sid-restart", "bro_base_url": upstream_url},
+                )
+                assert configured.status == 200
+                queued = await client.post(
+                    f"{first_url}/rl/complete",
+                    json={"rollout_id": "restart-rollout", "status": "completed", "reward": 1.0},
+                    headers={"Authorization": "Bearer sid-restart"},
+                )
+                assert queued.status == 200
+                for _ in range(100):
+                    if upstream_state["calls"] >= 1:
+                        break
+                    await asyncio.sleep(0.01)
+                assert upstream_state["calls"] >= 1
+
+        upstream_state["available"] = True
+        second_app = roll_server.create_app()
+        async with _serve(second_app):
+            for _ in range(200):
+                if second_app["outbox"].pending_count() == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert second_app["outbox"].pending_count() == 0
+
+    assert upstream_state["keys"][-1] == "restart-rollout:complete"
+
+
+@pytest.mark.asyncio
 async def test_optional_100_concurrency_large_payload_mock(tmp_path, monkeypatch):
     if os.environ.get("FORWARD_REQUEST_STRESS_100") != "1":
         pytest.skip("set FORWARD_REQUEST_STRESS_100=1 to run the 100-concurrency mock")

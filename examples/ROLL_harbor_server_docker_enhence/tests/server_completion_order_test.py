@@ -6,6 +6,9 @@ import importlib.util
 import os
 import sys
 import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 
@@ -191,6 +194,50 @@ def test_deadline_without_live_worker_uses_cleanup(module):
     assert state.metrics["project_cleanup"]["ok"] is True
 
 
+def test_control_auth_protects_metadata_and_rollout_routes(module):
+    os.environ["ROLL_IMAGE_CACHE_MAINTENANCE_ENABLED"] = "0"
+    os.environ["ROLL_HARBOR_PROJECT_CLEANUP_ENABLED"] = "0"
+    os.environ["ROLL_CONTROL_AUTH"] = "control-secret"
+    server = module.RollServer(host="127.0.0.1", port=0, max_concurrent=1)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), module.make_handler(server))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        with urllib.request.urlopen(f"{base}/healthz", timeout=2) as response:
+            assert response.status == 200
+        try:
+            urllib.request.urlopen(f"{base}/metadata", timeout=2)
+            raise AssertionError("metadata unexpectedly accepted without control auth")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+        try:
+            urllib.request.urlopen(f"{base}/rollout/missing/status", timeout=2)
+            raise AssertionError("rollout status unexpectedly accepted without control auth")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+        request = urllib.request.Request(
+            f"{base}/metadata",
+            headers={"Authorization": "Bearer control-secret"},
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert response.status == 200
+        status_request = urllib.request.Request(
+            f"{base}/rollout/missing/status",
+            headers={"Authorization": "Bearer control-secret"},
+        )
+        try:
+            urllib.request.urlopen(status_request, timeout=2)
+            raise AssertionError("missing rollout unexpectedly returned success")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2)
+        os.environ.pop("ROLL_CONTROL_AUTH", None)
+
+
 def main() -> None:
     module = load_server_module()
     test_completion_precedes_blocking_maintenance(module)
@@ -198,6 +245,7 @@ def main() -> None:
     test_capacity_is_held_until_cleanup_finishes(module)
     test_cancel_without_live_worker_uses_cleanup_before_terminal(module)
     test_deadline_without_live_worker_uses_cleanup(module)
+    test_control_auth_protects_metadata_and_rollout_routes(module)
     print("ok")
 
 

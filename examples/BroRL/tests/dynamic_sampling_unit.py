@@ -621,7 +621,10 @@ class WebagentPhase1IntegrationTest(unittest.TestCase):
     """Drives the real webagent generate through the pre-dispatch abort path."""
 
     def test_predispatch_abort_returns_abort_sample_without_cancel(self) -> None:
-        import BroRL.webagent.generate as webagent_generate
+        try:
+            import BroRL.webagent.generate as webagent_generate
+        except ModuleNotFoundError:
+            self.skipTest("WebAgent is not included in this open-source staging profile")
 
         calls = {"acquire": 0, "release": 0, "cancel": 0, "finish_route": 0, "deregister": 0}
 

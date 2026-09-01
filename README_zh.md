@@ -48,8 +48,8 @@ BroRL 将这些边界显式拆开：
 
 - **分布式 Agentic GRPO**：基于 slime `train_async.py`、Megatron 和 SGLang。
 - **可靠双平面传输**：rollout 控制与模型回调、最终结果传输相互独立。
-- **持久化 callback relay**：使用 `submit/query/ack`、显式幂等键和 SQLite
-  `/rl/complete` outbox。
+- **默认直连回调**：通过稳定的 ROLL local proxy、显式幂等键和 SQLite
+  `/rl/complete` outbox 完成可靠交付。
 - **有界动态采样**：限制候选预算，优先选择 informative group，并提供确定性 fallback。
 - **结构化终态语义**：区分任务完成、`AgentTimeoutError` 和基础设施中止。
 - **分层并发控制**：分别限制完整 trial、Agent setup、Compose cleanup、同 digest
@@ -67,10 +67,8 @@ BroRL 将这些边界显式拆开：
 
 ```text
 BroRL RollClient
-  -> Relay B /fetch
-  <-> ROLL 侧隧道客户端（WebSocket）
   -> ROLL server /rollout/start | /status | /cancel
-  <- worker 响应沿同一条 tunnel 链路返回
+  <- direct HTTP 响应
 ```
 
 ### 模型回调链路
@@ -78,8 +76,6 @@ BroRL RollClient
 ```text
 Agent
   -> ROLL local proxy
-  -> A ingress
-  -> 持久化 callback relay（submit/query/ack）
   -> BroProxyServer
   -> SGLang /generate
 ```
@@ -89,14 +85,13 @@ Agent
 ```text
 ROLL server
   -> 本地 SQLite complete outbox
-  -> A ingress / callback relay
   -> BroProxyServer /rl/complete
   -> BroRL generate
 ```
 
-模型回调与最终结果共用同一组 relay 组件，但交付语义不同。模型调用同步等待轮询得到的响应；
-`/rl/complete` 则先提交到 ROLL 侧 outbox，再使用稳定的 `<rollout_id>:complete` 键
-异步送达。
+模型调用同步等待 BroProxy 的直连响应。最终结果采用不同的交付合约：`/rl/complete` 先写入
+ROLL 侧 outbox，再使用稳定的 `<rollout_id>:complete` 键异步送达。网络隔离部署可显式
+启用两条 relay 链路，但不改变训练语义。
 
 ## 训练语义
 
@@ -159,8 +154,9 @@ exactly-once 交付。
 <rollout_id>:complete
 ```
 
-长模型请求通过 `submit/query/ack` 完成，不依赖单个脆弱的长 HTTP 连接。ROLL local
-proxy、relay 和 BroProxyServer 之间明确禁用真实 streaming，以保证 token cache 提交保持原子性。
+默认 direct 模型请求通过 ROLL local proxy 访问 BroProxyServer；可选 relay profile 使用
+`submit/query/ack` 替代脆弱的长连接。Local proxy 与 BroProxyServer 之间明确禁用真实
+streaming，以保证 token cache 提交保持原子性。
 
 ## 镜像与沙箱生命周期
 
@@ -204,7 +200,7 @@ examples/BroRL/
   generate.py                  进程内 BroRL 状态与 fallback
   proxy/                       provider transform、SGLang client、token cache
   roll/                        ROLL client、endpoint pool、并发门控
-  tunnel_ws/                   rollout 控制 relay client/server
+  tunnel_ws/                   可选 rollout 控制 relay client/server
   reward_post.py               trajectory-level GRPO 归一化
   dynamic_sampling_filter.py   informative/fallback group 策略
   sample_builder.py            turn 到 sample 的转换
@@ -213,7 +209,7 @@ examples/BroRL/
 examples/forward_request/
   roll_machine/                ROLL 侧 local proxy 和 complete outbox
   a_machine/                   无状态可达入口
-  b_machine/                   持久化 callback relay
+  b_machine/                   可选持久化 callback relay
   brorl_machine/               mock BroRL server
   tests/                       端到端 mock-chain 测试
 
@@ -260,8 +256,8 @@ callback-chain smoke 不需要 GPU 或容器依赖。
 
 ## 快速开始：Mock Callback Chain
 
-Mock chain 可以在不使用 GPU、Docker、TMax 和模型权重的情况下，验证 callback 注册、
-请求去重、`submit/query/ack` 和 `/rl/complete` outbox。
+Mock chain 可以在不使用 GPU、Docker、TMax 和模型权重的情况下，验证 direct local proxy、
+relay 注册、请求去重、`submit/query/ack` 和 `/rl/complete` outbox。
 
 在隔离环境安装测试依赖：
 
@@ -297,15 +293,17 @@ python examples/ROLL_harbor_server_docker_enhence/tests/project_cleanup_unit_tes
 python examples/ROLL_harbor_server_docker_enhence/tests/image_cache_maintenance_unit_test.py
 python examples/ROLL_harbor_server_docker_enhence/tests/image_cache_runner_mock_test.py
 python examples/ROLL_harbor_server_docker_enhence/tests/phase_gate_unit_test.py
+python examples/ROLL_harbor_server_docker_enhence/tests/pure_rollout_smoke.py
 ```
 
 ## 部署配置
 
 所有地址、路径和凭据都必须由部署环境提供，不要硬编码在源码中，也不要提交到 Git。
 
-跨主机的完整启动顺序、环境变量契约和健康检查见
-[链路启动指南](docs/DEPLOYMENT_zh.md)。指南只使用占位符；服务启动和镜像准入应在训练前
-一次完成，不能在 rollout 循环中重复执行。
+默认直连的完整启动顺序、环境变量契约和健康检查见
+[Direct 直连部署指南](docs/DEPLOYMENT_zh.md)。网络隔离场景另见
+[Relay 中转部署指南](docs/RELAY_DEPLOYMENT_zh.md)，代码级迁移和验收证据见
+[Direct 默认网络代码施工报告](docs/Direct默认网络代码施工报告.md)。
 
 ```bash
 # 通用根目录
@@ -315,32 +313,22 @@ export DATA_ROOT=/path/to/tasks
 export MODEL_ROOT=/path/to/models
 export CHECKPOINT_ROOT=/path/to/checkpoints
 
-# Rollout 控制平面
-export BRO_CONNECTIVITY_MODE=relay
-# 该变量历史名称虽含 FETCH，但应填写 relay 基础 URL；RollClient 会自行追加 /fetch。
-export BRO_TUNNEL_B_FETCH_URL="https://control-relay.example.invalid"
+# 控制面和回调面默认直连
+export BRO_CONNECTIVITY_MODE=direct
+export BRO_ROLL_AGENT_ACCESS_MODE=direct_proxy
+export BRO_ROLL_ADDRS="https://roll-service.example.invalid"
+export BRO_ROLL_CONTROL_AUTH="${BRO_ROLL_CONTROL_AUTH:?运行时注入}"
 
-# 模型回调平面
-export BRO_ROLL_AGENT_ACCESS_MODE=relay_proxy
-export BRO_CALLBACK_RELAY_BASE_URL="http://${CALLBACK_RELAY_HOST}:8098"
-export BRO_CALLBACK_RELAY_REGISTER_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/register"
-export BRO_CALLBACK_RELAY_CLOSE_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/close"
-
-# ROLL endpoint
-export BRO_ROLL_ADDRS="http://${ROLL_HOST}:8001"
-
-# 由 runtime 或 secret manager 注入密钥
-export BRO_TUNNEL_RELAY_AUTH="${BRO_TUNNEL_RELAY_AUTH:-}"
-export BRO_CALLBACK_RELAY_AUTH="${BRO_CALLBACK_RELAY_AUTH:-}"
+# 当前 worker 上 BroProxy 对 CPU ROLL 主机发布的地址
+export BRO_PROXY_HOST=0.0.0.0
+export BRO_PROXY_PORT=0
+export BRO_PROXY_ADVERTISE_HOST="${BRO_PROXY_ADVERTISE_HOST:-}"
 ```
 
 推荐的服务启动顺序：
 
 ```text
-control relay
-  -> 持久化 callback relay
-  -> 无状态 A ingress
-  -> ROLL local proxy
+ROLL local proxy（direct backend）
   -> ROLL server
   -> mock smoke / rollout debug
   -> 分布式训练
@@ -467,7 +455,7 @@ TensorBoard event、轨迹、checkpoint 和任务数据。
 ## 安全说明
 
 - ROLL local proxy 默认只绑定 loopback。
-- Relay 凭据通过 secret manager 或环境变量注入。
+- Control 与 relay 凭据通过 secret manager 或环境变量注入。
 - 不要提交模型 API key、session key、私有 URL 或 Registry 凭据。
 - Callback 数据库、outbox、日志和 trajectory dump 都应视为敏感数据。
 - 未配置认证和网络策略时，不要将 ROLL 控制服务暴露到公网。

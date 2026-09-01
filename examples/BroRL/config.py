@@ -83,9 +83,10 @@ class BroConfig:
     export_style: str = "per_turn"
     discount_factor: float = 1.0
 
-    connectivity_mode: str = "relay"
-    roll_agent_access_mode: str = "relay_proxy"
+    connectivity_mode: str = "direct"
+    roll_agent_access_mode: str = "direct_proxy"
     roll_addrs: tuple[str, ...] = ()
+    roll_control_auth: str | None = None
     tunnel_b_fetch_url: str = ""
     tunnel_relay_auth: str | None = None
     callback_relay_base_url: str = ""
@@ -123,13 +124,14 @@ class BroConfig:
         if not max_context and args is not None:
             max_context = int(getattr(args, "rollout_max_context_len", 0) or 0)
 
-        mode = os.getenv("BRO_CONNECTIVITY_MODE", "relay").strip().lower()
+        mode = os.getenv("BRO_CONNECTIVITY_MODE", "direct").strip().lower()
         if mode not in {"relay", "direct"}:
             raise ValueError("BRO_CONNECTIVITY_MODE must be 'relay' or 'direct'")
 
+        agent_mode_default = "relay_proxy" if mode == "relay" else "direct_proxy"
+        agent_mode = os.getenv("BRO_ROLL_AGENT_ACCESS_MODE", agent_mode_default).strip().lower()
+
         roll_addrs = tuple(_csv(os.getenv("BRO_ROLL_ADDRS")))
-        if not roll_addrs:
-            roll_addrs = ("http://127.0.0.1:18080",)
 
         cfg = cls(
             proxy_host=os.getenv("BRO_PROXY_HOST", "0.0.0.0"),
@@ -151,8 +153,9 @@ class BroConfig:
             export_style=os.getenv("BRO_EXPORT_STYLE", "per_turn"),
             discount_factor=_float_env("BRO_DISCOUNT_FACTOR", 1.0),
             connectivity_mode=mode,
-            roll_agent_access_mode=os.getenv("BRO_ROLL_AGENT_ACCESS_MODE", "relay_proxy").strip().lower(),
+            roll_agent_access_mode=agent_mode,
             roll_addrs=roll_addrs,
+            roll_control_auth=os.getenv("BRO_ROLL_CONTROL_AUTH") or None,
             tunnel_b_fetch_url=(os.getenv("BRO_TUNNEL_B_FETCH_URL") or "").rstrip("/"),
             tunnel_relay_auth=os.getenv("BRO_TUNNEL_RELAY_AUTH") or None,
             callback_relay_base_url=(os.getenv("BRO_CALLBACK_RELAY_BASE_URL") or "").rstrip("/"),
@@ -196,18 +199,17 @@ class BroConfig:
             raise ValueError("BRO_CALLBACK_*_MAX_RETRIES must be >= 1")
         if self.callback_register_retry_base_s < 0:
             raise ValueError("BRO_CALLBACK_REGISTER_RETRY_BASE_S must be >= 0")
+        if not self.roll_addrs:
+            raise ValueError("BRO_ROLL_ADDRS must contain at least one ROLL server URL")
         if self.connectivity_mode == "relay" and not self.tunnel_b_fetch_url:
             raise ValueError("relay mode requires BRO_TUNNEL_B_FETCH_URL")
-        if self.connectivity_mode == "relay" and not self.callback_relay_base_url and not self.relay_loopback_ok:
-            raise ValueError("relay mode requires BRO_CALLBACK_RELAY_BASE_URL unless BRO_RELAY_LOOPBACK_OK=1")
-        if self.connectivity_mode == "relay" and not self.callback_relay_register_url and not self.relay_loopback_ok:
-            raise ValueError("relay mode requires BRO_CALLBACK_RELAY_REGISTER_URL unless BRO_RELAY_LOOPBACK_OK=1")
         if self.roll_agent_access_mode not in {"relay_proxy", "direct_proxy", "direct_bypass"}:
             raise ValueError("BRO_ROLL_AGENT_ACCESS_MODE must be relay_proxy, direct_proxy, or direct_bypass")
-        if self.connectivity_mode == "relay" and self.roll_agent_access_mode != "relay_proxy":
-            raise ValueError("relay connectivity requires BRO_ROLL_AGENT_ACCESS_MODE=relay_proxy")
-        if self.connectivity_mode == "direct" and self.roll_agent_access_mode == "relay_proxy":
-            raise ValueError("direct connectivity requires BRO_ROLL_AGENT_ACCESS_MODE=direct_proxy or direct_bypass")
+        if self.roll_agent_access_mode == "relay_proxy":
+            if not self.callback_relay_base_url and not self.relay_loopback_ok:
+                raise ValueError("relay_proxy requires BRO_CALLBACK_RELAY_BASE_URL unless BRO_RELAY_LOOPBACK_OK=1")
+            if not self.callback_relay_register_url and not self.relay_loopback_ok:
+                raise ValueError("relay_proxy requires BRO_CALLBACK_RELAY_REGISTER_URL unless BRO_RELAY_LOOPBACK_OK=1")
 
     def direct_proxy_root(self, bound_port: int) -> str:
         return f"http://{self.proxy_advertise_host}:{bound_port}"

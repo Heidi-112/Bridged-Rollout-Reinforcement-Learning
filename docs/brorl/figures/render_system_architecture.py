@@ -42,11 +42,11 @@ LIFECYCLE = "#9E8961"
 TEXT = {
     "en": {
         "title": "BroRL: Bridged Rollout Reinforcement Learning",
-        "subtitle": "Training · reliable transport · remote agent execution",
+        "subtitle": "Training · direct network · remote agent execution",
         "train_panel": "Training Cluster",
         "train_subtitle": "slime / Ray",
-        "relay_panel": "Transport",
-        "relay_subtitle": "control + callback",
+        "relay_panel": "Direct Network",
+        "relay_subtitle": "two-way IP",
         "roll_panel": "Execution Layer",
         "roll_subtitle": "ROLL / Harbor / Docker",
         "trainer": "Async Trainer",
@@ -61,16 +61,12 @@ TEXT = {
         "actor_detail": "policy optimization",
         "sampling": "Sampling + GRPO",
         "sampling_detail": "bounded candidates",
-        "control_relay": "Relay B",
-        "control_relay_detail": "durable request\nstate",
-        "control_client": "ROLL-side\nClient",
-        "control_client_detail": "WebSocket bridge",
-        "callback_relay": "Durable Relay",
-        "callback_relay_detail": "submit / query / ack",
-        "ingress": "A Ingress",
-        "ingress_detail": "reachable\ngateway",
+        "control_relay": "Direct HTTP Control",
+        "control_relay_detail": "start / status / cancel",
+        "callback_relay": "Direct Proxy Route",
+        "callback_relay_detail": "model calls + completion",
         "contract": "Reliability Contract",
-        "contract_detail": "stable request identity\ndurable result delivery\nbounded retries",
+        "contract_detail": "stable request identity\nbidirectional IP reachability\ntrusted network policy",
         "roll_server": "ROLL Server",
         "roll_server_detail": "start / status / cancel",
         "local_proxy": "Local Proxy",
@@ -94,11 +90,11 @@ TEXT = {
     },
     "zh": {
         "title": "BroRL：桥接式 Rollout 强化学习系统",
-        "subtitle": "训练 · 可靠传输 · 远程智能体执行",
+        "subtitle": "训练 · 直连网络 · 远程智能体执行",
         "train_panel": "训练集群",
         "train_subtitle": "slime / Ray",
-        "relay_panel": "可靠传输层",
-        "relay_subtitle": "控制 + 回调",
+        "relay_panel": "Direct 直连网络",
+        "relay_subtitle": "双向可达",
         "roll_panel": "远程执行层",
         "roll_subtitle": "ROLL / Harbor / Docker",
         "trainer": "异步训练器",
@@ -113,16 +109,12 @@ TEXT = {
         "actor_detail": "策略优化",
         "sampling": "动态采样 + GRPO",
         "sampling_detail": "有界候选集",
-        "control_relay": "Relay B",
-        "control_relay_detail": "持久化请求状态",
-        "control_client": "ROLL 侧客户端",
-        "control_client_detail": "WebSocket 桥接",
-        "callback_relay": "持久化 Relay",
-        "callback_relay_detail": "submit / query / ack",
-        "ingress": "A 入口",
-        "ingress_detail": "可达性网关",
+        "control_relay": "Direct HTTP 控制",
+        "control_relay_detail": "start / status / cancel",
+        "callback_relay": "Direct Proxy 路由",
+        "callback_relay_detail": "模型请求 + 完成通知",
         "contract": "可靠性合约",
-        "contract_detail": "稳定请求标识\n持久化结果交付\n有界重试",
+        "contract_detail": "稳定请求标识\n双向 IP 可达\n可信网络策略",
         "roll_server": "ROLL Server",
         "roll_server_detail": "start / status / cancel",
         "local_proxy": "本地代理",
@@ -375,21 +367,8 @@ def render(lang: str) -> plt.Figure:
     node(ax, regular, bold, (0.72, 2.42), 2.45, 0.93, t["actor"], t["actor_detail"])
     node(ax, regular, bold, (3.77, 2.42), 2.45, 0.93, t["sampling"], t["sampling_detail"], title_size=10.0)
 
-    node(ax, regular, bold, (7.20, 6.52), 1.40, 0.93, t["control_relay"], t["control_relay_detail"], title_size=9.3, detail_size=7.0)
-    node(
-        ax,
-        regular,
-        bold,
-        (8.96, 6.52),
-        1.32,
-        0.93,
-        t["control_client"],
-        t["control_client_detail"],
-        title_size=7.9,
-        detail_size=6.8,
-    )
-    node(ax, regular, bold, (7.20, 4.65), 1.70, 1.05, t["callback_relay"], t["callback_relay_detail"], title_size=9.3, detail_size=7.3)
-    node(ax, regular, bold, (9.23, 4.65), 1.15, 1.05, t["ingress"], t["ingress_detail"], title_size=8.6, detail_size=7.2)
+    node(ax, regular, bold, (7.30, 6.52), 2.87, 0.93, t["control_relay"], t["control_relay_detail"], title_size=10.0, detail_size=7.5)
+    node(ax, regular, bold, (7.30, 4.65), 2.87, 1.05, t["callback_relay"], t["callback_relay_detail"], title_size=10.0, detail_size=7.5)
     ax.text(8.73, 1.95, t["contract"], fontproperties=bold, fontsize=10.0, color=INK, ha="center")
     ax.text(
         8.73,
@@ -409,24 +388,22 @@ def render(lang: str) -> plt.Figure:
     node(ax, regular, bold, (11.23, 2.97), 3.95, 1.02, t["harbor"], t["harbor_detail"])
     node(ax, regular, bold, (11.23, 1.42), 3.95, 0.93, t["task"], t["task_detail"])
 
-    # Control requests travel down through Relay B and the long-lived tunnel
-    # client. Worker HTTP responses return through the same route.
-    arrow(ax, [(6.22, 7.00), (7.20, 7.00)], color=CONTROL, dashed=True, style="<|-|>", head_scale=10.5)
-    arrow(ax, [(8.60, 7.00), (8.96, 7.00)], color=CONTROL, dashed=True, style="<|-|>", head_scale=9.0)
-    arrow(ax, [(10.28, 7.00), (11.23, 7.00)], color=CONTROL, dashed=True, style="<|-|>", head_scale=10.5)
+    # Direct control requests and responses cross the trusted network without
+    # a tunnel process.
+    arrow(ax, [(6.22, 7.00), (7.30, 7.00)], color=CONTROL, style="<|-|>", head_scale=10.5)
+    arrow(ax, [(10.17, 7.00), (11.23, 7.00)], color=CONTROL, style="<|-|>", head_scale=10.5)
     label(ax, bold, 8.73, 6.18, t["control_flow"], CONTROL)
 
     # Model requests and responses use one dedicated bidirectional lane.
-    arrow(ax, [(11.23, 5.40), (10.38, 5.40)], color=MODEL, style="<|-|>")
-    arrow(ax, [(9.23, 5.40), (8.90, 5.40)], color=MODEL, style="<|-|>")
-    arrow(ax, [(7.20, 5.40), (6.22, 5.40)], color=MODEL, style="<|-|>")
+    arrow(ax, [(11.23, 5.40), (10.17, 5.40)], color=MODEL, style="<|-|>")
+    arrow(ax, [(7.30, 5.40), (6.22, 5.40)], color=MODEL, style="<|-|>")
     label(ax, bold, 10.78, 5.68, t["model_flow"], MODEL)
 
-    # Terminal results share the relay components but have a separate lane.
+    # Terminal results use the same direct route but remain a separate durable
+    # delivery lane through the local outbox.
     arrow(ax, [(12.30, 6.52), (12.30, 5.73)], color=RESULT)
-    arrow(ax, [(11.23, 4.84), (10.38, 4.84)], color=RESULT)
-    arrow(ax, [(9.23, 4.84), (8.90, 4.84)], color=RESULT)
-    arrow(ax, [(7.20, 4.84), (6.22, 4.84)], color=RESULT)
+    arrow(ax, [(11.23, 4.84), (10.17, 4.84)], color=RESULT)
+    arrow(ax, [(7.30, 4.84), (6.22, 4.84)], color=RESULT)
     label(ax, bold, 10.79, 4.55, t["result_flow"], RESULT)
 
     # Cluster-local data and policy update loop.
@@ -445,7 +422,7 @@ def render(lang: str) -> plt.Figure:
     arrow(ax, [(13.20, 2.97), (13.20, 2.35)], color=LIFECYCLE, style="<|-|>")
     arrow(ax, [(11.55, 3.99), (11.55, 4.73)], color=MODEL, style="<|-|>")
 
-    legend_item(ax, regular, 0.65, t["legend_control"], CONTROL, dashed=True)
+    legend_item(ax, regular, 0.65, t["legend_control"], CONTROL)
     legend_item(ax, regular, 2.70, t["legend_model"], MODEL)
     legend_item(ax, regular, 5.45, t["legend_result"], RESULT)
     legend_item(ax, regular, 8.25, t["legend_update"], UPDATE)
@@ -456,8 +433,11 @@ def render(lang: str) -> plt.Figure:
 
 def save(lang: str, stem: str) -> None:
     fig = render(lang)
-    fig.savefig(OUTPUT_DIR / f"{stem}.svg")
-    fig.savefig(OUTPUT_DIR / f"{stem}.png", dpi=220)
+    svg_path = OUTPUT_DIR / f"{stem}.svg"
+    fig.savefig(svg_path, metadata={"Date": None})
+    svg_text = svg_path.read_text(encoding="utf-8")
+    svg_path.write_text("\n".join(line.rstrip() for line in svg_text.splitlines()) + "\n", encoding="utf-8")
+    fig.savefig(OUTPUT_DIR / f"{stem}.png", dpi=220, metadata={"Software": "Matplotlib"})
     plt.close(fig)
 
 
@@ -471,6 +451,7 @@ def main() -> None:
             # Convert labels to paths so both language variants render
             # consistently on GitHub without requiring local CJK fonts.
             "svg.fonttype": "path",
+            "svg.hashsalt": "brorl-direct-architecture-v1",
         }
     )
     save("en", "system_architecture")

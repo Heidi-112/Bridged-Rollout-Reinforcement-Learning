@@ -10,6 +10,7 @@ small result JSON.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import signal
@@ -172,6 +173,7 @@ class RollServer:
     def __init__(self, *, host: str, port: int, max_concurrent: int) -> None:
         self.host = host
         self.port = port
+        self.control_auth = os.getenv("ROLL_CONTROL_AUTH") or None
         self.registry = TaskRegistry(max_concurrent)
         self.local_proxy = os.getenv("ROLL_LOCAL_PROXY_URL", "http://127.0.0.1:8080").rstrip("/")
         self.agent_model_base = os.getenv("ROLL_AGENT_MODEL_BASE_URL", self.local_proxy).rstrip("/")
@@ -261,6 +263,7 @@ class RollServer:
             "max_concurrent": self.registry.ledger.max_concurrent,
             "capacity_used": self.registry.ledger.capacity_used,
             "accepting": self.registry.ledger.capacity_used < self.registry.ledger.max_concurrent,
+            "control_auth_required": self.control_auth is not None,
             "local_proxy": self.local_proxy,
             "agent_model_base": self.agent_model_base,
             "docker_root_free_bytes": docker_free,
@@ -446,6 +449,16 @@ class RollServer:
                 post_json(target, body, headers=headers, timeout=10)
                 state.complete_queued = True
                 log("complete_queued", rollout_id=state.rollout_id, status=state.status)
+                if agent_access_mode(state.req) != "direct_bypass":
+                    try:
+                        post_json(
+                            f"{self.local_proxy}/session/close",
+                            {"session_api_key": state.req["session_api_key"]},
+                            timeout=5,
+                        )
+                        log("proxy_session_closed", rollout_id=state.rollout_id)
+                    except Exception as exc:
+                        log("proxy_session_close_error", rollout_id=state.rollout_id, error=str(exc)[:300])
                 return
             except Exception as exc:
                 log("complete_error", rollout_id=state.rollout_id, attempt=attempt, error=str(exc)[:300])
@@ -642,14 +655,38 @@ def make_handler(server: RollServer) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
+        def authorized(self) -> bool:
+            if server.control_auth is None:
+                return True
+            authorization = self.headers.get("Authorization", "")
+            expected = f"Bearer {server.control_auth}"
+            if hmac.compare_digest(authorization, expected):
+                return True
+            send_json(self, 401, {"error": "unauthorized"})
+            return False
+
         def do_GET(self) -> None:
             if self.path == "/healthz":
-                send_json(self, 200, {"ok": True, **server.metadata()})
+                send_json(
+                    self,
+                    200,
+                    {
+                        "ok": True,
+                        "kind": "harbor_terminal_bench",
+                        "accepting": server.registry.ledger.capacity_used < server.registry.ledger.max_concurrent,
+                        "capacity_used": server.registry.ledger.capacity_used,
+                        "control_auth_required": server.control_auth is not None,
+                    },
+                )
                 return
             if self.path == "/metadata":
+                if not self.authorized():
+                    return
                 send_json(self, 200, server.metadata())
                 return
             if self.path.startswith("/rollout/") and self.path.endswith("/status"):
+                if not self.authorized():
+                    return
                 rollout_id = self.path.split("/")[2]
                 status, body = server.status(rollout_id)
                 send_json(self, status, body)
@@ -658,10 +695,14 @@ def make_handler(server: RollServer) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             if self.path == "/rollout/start":
+                if not self.authorized():
+                    return
                 status, body = server.start(read_json(self), dict(self.headers))
                 send_json(self, status, body)
                 return
             if self.path.startswith("/rollout/") and self.path.endswith("/cancel"):
+                if not self.authorized():
+                    return
                 rollout_id = self.path.split("/")[2]
                 status, body = server.cancel(rollout_id)
                 send_json(self, status, body)

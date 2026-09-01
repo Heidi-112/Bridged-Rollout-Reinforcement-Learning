@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import sqlite3
 import sys
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +55,10 @@ def log(event: str, **fields: Any) -> None:
     print("[roll_proxy]", dumps(safe), file=sys.stderr, flush=True)
 
 
+def route_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
 def preview(raw: bytes, limit: int = 300) -> str:
     return raw[:limit].decode("utf-8", errors="replace").replace("\n", "\\n")
 
@@ -69,8 +75,11 @@ def submit_retry_delay(attempt: int) -> float:
 
 class Outbox:
     def __init__(self, path: str) -> None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        db_path = Path(path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        db_path.touch(mode=0o600, exist_ok=True)
+        db_path.chmod(0o600)
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.db:
             self.db.execute(
@@ -113,6 +122,13 @@ class Outbox:
         with self.db:
             self.db.execute("UPDATE complete_outbox SET retry_count=?,next_retry_at=?,last_error=? WHERE id=?", (retry, time.time() + delay, err[:500], row_id))
 
+    def pending_count(self) -> int:
+        row = self.db.execute("SELECT COUNT(*) FROM complete_outbox WHERE done=0").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def close(self) -> None:
+        self.db.close()
+
 
 def route_id(app: web.Application, headers: dict[str, str], body: dict[str, Any] | None) -> str:
     s = sid(headers)
@@ -123,14 +139,16 @@ def route_id(app: web.Application, headers: dict[str, str], body: dict[str, Any]
         return str(app["relay_sid_routes"].get(relay_session_id) or relay_session_id)
     if app["default_rsid"]:
         return str(app["relay_sid_routes"].get(app["default_rsid"]) or app["default_rsid"])
-    raise web.HTTPBadRequest(text="missing relay_session_id mapping; call /session/configure or set ROLL_RELAY_SESSION_ID")
+    raise web.HTTPBadRequest(text="missing session mapping; call /session/configure before agent traffic")
 
 
 def route_config(app: web.Application, route: str) -> dict[str, Any]:
     cfg = app["routes"].get(route)
     if cfg:
         return cfg
-    return {"mode": "relay", "relay_session_id": route}
+    if app["default_backend_mode"] == "relay":
+        return {"mode": "relay", "relay_session_id": route}
+    raise web.HTTPBadRequest(text="session route is not configured")
 
 
 async def direct_wait(app: web.Application, cfg: dict[str, Any], path: str, req_id: str, body: dict[str, Any], timeout: float, headers: dict[str, str]) -> dict[str, Any]:
@@ -139,10 +157,10 @@ async def direct_wait(app: web.Application, cfg: dict[str, Any], path: str, req_
     if cfg.get("route_id") and "Authorization" not in headers and "authorization" not in headers:
         headers["Authorization"] = f"Bearer {cfg['route_id']}"
     started = time.monotonic()
-    log("direct_start", request_id=req_id, route_id=str(cfg.get("route_id")), path=path, timeout_s=timeout)
+    log("direct_start", request_id=req_id, route_hash=route_hash(str(cfg.get("route_id") or "")), path=path, timeout_s=timeout)
     async with app["client"].post(f"{base}/{path.lstrip('/')}", json=body, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
         raw = await r.read()
-        log("direct_done", request_id=req_id, route_id=str(cfg.get("route_id")), path=path, status=r.status, response_bytes=len(raw), elapsed_s=round(time.monotonic() - started, 3))
+        log("direct_done", request_id=req_id, route_hash=route_hash(str(cfg.get("route_id") or "")), path=path, status=r.status, response_bytes=len(raw), elapsed_s=round(time.monotonic() - started, 3))
         return {"status": r.status, "headers": dict(r.headers), "body_b64": b64(raw)}
 
 
@@ -323,14 +341,14 @@ async def vendor(req: web.Request) -> web.Response:
     req.app["seq"] += 1
     req_id = req.headers.get("Idempotency-Key") or f"{rollout}:llm:{req.app['seq']}:{uuid.uuid4().hex}"
     route = route_id(req.app, dict(req.headers), body)
-    log("vendor_start", request_id=req_id, route_id=route, path="/" + req.match_info["path"].lstrip("/"))
+    log("vendor_start", request_id=req_id, route_hash=route_hash(route), path="/" + req.match_info["path"].lstrip("/"))
     try:
         response = await submit_wait(req.app, route, "/" + req.match_info["path"].lstrip("/"), req_id, body, req.app["timeout"], clean(dict(req.headers)))
     except Exception as e:
-        log("vendor_error", request_id=req_id, route_id=route, error_type=type(e).__name__, error=str(e)[:500])
+        log("vendor_error", request_id=req_id, route_hash=route_hash(route), error_type=type(e).__name__, error=str(e)[:500])
         raise
     raw = unb64(response.get("body_b64"))
-    log("vendor_done", request_id=req_id, route_id=route, status=int(response["status"]), response_bytes=len(raw))
+    log("vendor_done", request_id=req_id, route_hash=route_hash(route), status=int(response["status"]), response_bytes=len(raw))
     return web.Response(status=int(response["status"]), headers=clean(response.get("headers") or {}), body=raw)
 
 
@@ -352,8 +370,22 @@ async def configure(req: web.Request) -> web.Response:
         cfg = {"mode": "direct", "bro_base_url": bro_base_url, "route_id": route}
     req.app["sid_routes"][session_api_key] = route
     req.app["routes"][route] = cfg
-    log("configure", route_id=route, backend_mode=mode, relay_session_id=cfg.get("relay_session_id"), bro_base_url=cfg.get("bro_base_url"))
+    log("configure", route_hash=route_hash(route), backend_mode=mode, relay_session_id=cfg.get("relay_session_id"), bro_base_url=cfg.get("bro_base_url"))
     return web.json_response({"ok": True})
+
+
+async def close_session(req: web.Request) -> web.Response:
+    body = await req.json()
+    session_api_key = str(body.get("session_api_key") or sid(dict(req.headers)) or "")
+    if not session_api_key:
+        raise web.HTTPBadRequest(text="session_api_key is required")
+    route = req.app["sid_routes"].pop(session_api_key, session_api_key)
+    removed = req.app["routes"].pop(route, None) is not None
+    stale_relay_ids = [key for key, value in req.app["relay_sid_routes"].items() if value == route]
+    for relay_session_id in stale_relay_ids:
+        req.app["relay_sid_routes"].pop(relay_session_id, None)
+    log("session_close", route_hash=route_hash(route), removed=removed, relay_routes_removed=len(stale_relay_ids))
+    return web.json_response({"closed": removed})
 
 
 async def complete(req: web.Request) -> web.Response:
@@ -363,7 +395,7 @@ async def complete(req: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="rollout_id is required")
     route = route_id(req.app, dict(req.headers), body)
     req.app["outbox"].enqueue(route, rollout, body, route_config(req.app, route))
-    log("complete_queued", route_id=route, rollout_id=rollout)
+    log("complete_queued", route_hash=route_hash(route), rollout_id=rollout)
     return web.json_response({"queued": True})
 
 
@@ -411,7 +443,15 @@ async def outbox_loop(app: web.Application) -> None:
 
 
 async def healthz(req: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "relay_base": req.app["relay_base"]})
+    return web.json_response(
+        {
+            "status": "ok",
+            "default_backend_mode": req.app["default_backend_mode"],
+            "relay_configured": bool(req.app["relay_base"]),
+            "configured_routes": len(req.app["routes"]),
+            "outbox_pending": req.app["outbox"].pending_count(),
+        }
+    )
 
 
 async def models(req: web.Request) -> web.Response:
@@ -420,7 +460,14 @@ async def models(req: web.Request) -> web.Response:
 
 def create_app() -> web.Application:
     app = web.Application(client_max_size=int(os.environ.get("ROLL_PROXY_CLIENT_MAX_SIZE", str(256 * 1024 * 1024))))
-    app["relay_base"] = os.environ.get("ROLL_CALLBACK_RELAY_BASE_URL", "http://127.0.0.1:8099/brorl").rstrip("/")
+    app["relay_base"] = os.environ.get("ROLL_CALLBACK_RELAY_BASE_URL", "").rstrip("/")
+    configured_default = os.environ.get("ROLL_PROXY_DEFAULT_BACKEND_MODE")
+    default_backend_mode = (configured_default or ("relay" if app["relay_base"] else "direct")).strip().lower()
+    if default_backend_mode not in {"direct", "relay"}:
+        raise RuntimeError("ROLL_PROXY_DEFAULT_BACKEND_MODE must be direct or relay")
+    app["default_backend_mode"] = default_backend_mode
+    if default_backend_mode == "relay" and not app["relay_base"]:
+        raise RuntimeError("relay default backend requires ROLL_CALLBACK_RELAY_BASE_URL")
     app["default_rsid"] = os.environ.get("ROLL_RELAY_SESSION_ID", "")
     app["timeout"] = float(os.environ.get("ROLL_PROXY_REQUEST_TIMEOUT_S", "240"))
     app["complete_timeout"] = float(os.environ.get("ROLL_PROXY_COMPLETE_TIMEOUT_S", "60"))
@@ -433,6 +480,7 @@ def create_app() -> web.Application:
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/v1/models", models)
     app.router.add_post("/session/configure", configure)
+    app.router.add_post("/session/close", close_session)
     app.router.add_post("/rl/complete", complete)
     app.router.add_post("/{path:.*}", vendor)
 
@@ -442,7 +490,10 @@ def create_app() -> web.Application:
 
     async def cleanup(app: web.Application) -> None:
         app["outbox_task"].cancel()
+        with suppress(asyncio.CancelledError):
+            await app["outbox_task"]
         await app["client"].close()
+        app["outbox"].close()
 
     app.on_startup.append(startup)
     app.on_cleanup.append(cleanup)

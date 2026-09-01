@@ -188,7 +188,7 @@ class RollClient:
 
     async def prepare_callback_route(self, sid: str, rollout_id: str, api_key: str, *, ttl_s: float | None = None) -> ContractUrls:
         root = self.proxy_root_url
-        if self.cfg.connectivity_mode == "direct":
+        if self.cfg.roll_agent_access_mode != "relay_proxy":
             return ContractUrls(root, root, {"openai": f"{root}/v1", "anthropic": root, "google": root})
 
         relay_root = self.cfg.callback_relay_base_url.rstrip("/")
@@ -225,7 +225,7 @@ class RollClient:
         )
 
     async def deregister_callback(self, rollout_id: str) -> None:
-        if self.cfg.connectivity_mode != "relay":
+        if self.cfg.roll_agent_access_mode != "relay_proxy":
             return
         close_url = self.cfg.callback_relay_close_url or _derive_close_url(self.cfg.callback_relay_register_url)
         if not close_url:
@@ -298,22 +298,18 @@ class RollClient:
         await self._post_control(handle.cancel_url, {"rollout_id": handle.rollout_id}, idem=f"{handle.rollout_id}:cancel")
 
     async def status(self, handle: RolloutHandle) -> dict[str, Any]:
+        idem = f"{handle.rollout_id}:status"
         if self.cfg.connectivity_mode == "relay":
             payload = _fetch_payload(
                 method="GET",
                 url=handle.status_url,
-                idem=f"{handle.rollout_id}:status",
-                headers={"Idempotency-Key": f"{handle.rollout_id}:status"},
+                idem=idem,
+                headers=self._worker_headers(idem),
                 timeout_s=self.cfg.fetch_transport_timeout_s,
                 max_body_bytes=self.cfg.tunnel_fetch_max_body_bytes,
             )
-            return await self._fetch_with_retry(payload, idem=f"{handle.rollout_id}:status")
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.get(handle.status_url) as resp:
-                data = await resp.json(content_type=None)
-                if resp.status >= 400:
-                    raise RuntimeError(f"ROLL status failed {resp.status}: {data}")
-                return data
+            return await self._fetch_with_retry(payload, idem=idem)
+        return await self._get_control(handle.status_url, idem=idem)
 
     async def _post_control(
         self,
@@ -337,7 +333,7 @@ class RollClient:
                 url=url,
                 idem=rid,
                 body=payload,
-                headers={"Idempotency-Key": idem},
+                headers=self._worker_headers(idem),
                 timeout_s=self.cfg.fetch_transport_timeout_s,
                 max_body_bytes=self.cfg.tunnel_fetch_max_body_bytes,
             )
@@ -348,13 +344,16 @@ class RollClient:
         for attempt in range(1, attempts + 1):
             try:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(url, json=payload, headers={"Idempotency-Key": idem}) as resp:
+                    async with session.post(url, json=payload, headers=self._worker_headers(idem)) as resp:
                         data = await resp.json(content_type=None)
                         if resp.status >= 400:
                             raise WorkerStatusError(resp.status, data)
                         return data
-            except WorkerStatusError:
-                raise
+            except WorkerStatusError as exc:
+                last_exc = exc
+                if attempt >= attempts or not _is_retryable_control_error(exc):
+                    raise
+                await asyncio.sleep(self._retry_delay(attempt))
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_exc = exc
                 if attempt >= attempts:
@@ -362,6 +361,37 @@ class RollClient:
                 await asyncio.sleep(self._retry_delay(attempt))
         assert last_exc is not None
         raise last_exc
+
+    async def _get_control(self, url: str, *, idem: str) -> dict[str, Any]:
+        timeout = aiohttp.ClientTimeout(total=self.cfg.fetch_transport_timeout_s)
+        attempts = max(1, int(self.cfg.tunnel_fetch_max_retries))
+        last_exc: BaseException | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url, headers=self._worker_headers(idem)) as resp:
+                        data = await resp.json(content_type=None)
+                        if resp.status >= 400:
+                            raise WorkerStatusError(resp.status, data)
+                        return data
+            except WorkerStatusError as exc:
+                last_exc = exc
+                if attempt >= attempts or not _is_retryable_control_error(exc):
+                    raise
+                await asyncio.sleep(self._retry_delay(attempt))
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                if attempt >= attempts:
+                    raise
+                await asyncio.sleep(self._retry_delay(attempt))
+        assert last_exc is not None
+        raise last_exc
+
+    def _worker_headers(self, idem: str) -> dict[str, str]:
+        headers = {"Idempotency-Key": idem}
+        if self.cfg.roll_control_auth:
+            headers["Authorization"] = f"Bearer {self.cfg.roll_control_auth}"
+        return headers
 
     def _relay_headers(self, idem: str) -> dict[str, str]:
         headers = {"Idempotency-Key": idem}

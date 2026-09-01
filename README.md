@@ -63,8 +63,8 @@ delivery. BroRL makes those boundaries explicit:
   SGLang.
 - **Reliable two-plane transport** with rollout control separated from model
   callbacks and terminal-result delivery.
-- **Durable callback relay** using `submit/query/ack`, explicit idempotency and
-  a SQLite-backed `/rl/complete` outbox.
+- **Direct-by-default callbacks** through a stable ROLL local proxy with
+  explicit idempotency and a SQLite-backed `/rl/complete` outbox.
 - **Bounded dynamic sampling** with finite candidate budgets, informative-group
   selection and deterministic fallback.
 - **Structured terminal semantics** that distinguish completed tasks,
@@ -85,10 +85,8 @@ delivery. BroRL makes those boundaries explicit:
 
 ```text
 BroRL RollClient
-  -> Relay B /fetch
-  <-> ROLL-side tunnel client over WebSocket
   -> ROLL server /rollout/start | /status | /cancel
-  <- worker response returns through the same tunnel path
+  <- direct HTTP response
 ```
 
 ### Model callback path
@@ -96,8 +94,6 @@ BroRL RollClient
 ```text
 Agent
   -> ROLL local proxy
-  -> A ingress
-  -> durable callback relay (submit/query/ack)
   -> BroProxyServer
   -> SGLang /generate
 ```
@@ -107,15 +103,15 @@ Agent
 ```text
 ROLL server
   -> local SQLite complete outbox
-  -> A ingress / callback relay
   -> BroProxyServer /rl/complete
   -> BroRL generate
 ```
 
-The model callback and terminal-result paths share the same relay components,
-but they have different delivery semantics. Model calls synchronously wait for
-the polled response. `/rl/complete` is first committed to the ROLL-side outbox
-and then delivered asynchronously with a stable `<rollout_id>:complete` key.
+Model calls synchronously wait for the direct BroProxy response. Terminal
+results use a different delivery contract: `/rl/complete` is first committed
+to the ROLL-side outbox and then delivered asynchronously with a stable
+`<rollout_id>:complete` key. Disconnected networks can explicitly enable the
+two relay planes without changing training semantics.
 
 ## Training Semantics
 
@@ -182,9 +178,10 @@ Stable keys include:
 <rollout_id>:complete
 ```
 
-Long model requests use `submit/query/ack` rather than holding a single fragile
-HTTP request open. Real streaming is intentionally disabled across the ROLL
-local proxy, relay and BroProxyServer so token-cache commits remain atomic.
+Direct model requests use the ROLL local proxy as a stable endpoint. The
+optional relay profile replaces a fragile long request with
+`submit/query/ack`. Real streaming is intentionally disabled between the local
+proxy and BroProxyServer so token-cache commits remain atomic.
 
 ## Image and Sandbox Lifecycle
 
@@ -232,7 +229,7 @@ examples/BroRL/
   generate.py                  process-local BroRL state and fallback handling
   proxy/                       provider transforms, SGLang client, token cache
   roll/                        ROLL client, endpoint pool, concurrency gate
-  tunnel_ws/                   rollout control relay client/server
+  tunnel_ws/                   optional rollout-control relay client/server
   reward_post.py               trajectory-level GRPO normalization
   dynamic_sampling_filter.py   informative/fallback group policy
   sample_builder.py            turn-to-sample conversion
@@ -241,7 +238,7 @@ examples/BroRL/
 examples/forward_request/
   roll_machine/                ROLL-side local proxy and complete outbox
   a_machine/                   stateless reachable ingress
-  b_machine/                   durable callback relay
+  b_machine/                   optional durable callback relay
   brorl_machine/               mock BroRL server for smoke tests
   tests/                       end-to-end mock-chain tests
 
@@ -289,9 +286,9 @@ not require those GPU or container dependencies.
 
 ## Quick Start: Mock Callback Chain
 
-The mock chain validates callback registration, request deduplication,
-`submit/query/ack` and the `/rl/complete` outbox without requiring GPUs, Docker,
-TMax or model weights.
+The mock chain validates direct local-proxy routing, relay registration,
+request deduplication, `submit/query/ack` and the `/rl/complete` outbox without
+requiring GPUs, Docker, TMax or model weights.
 
 Install the test dependencies in an isolated environment:
 
@@ -328,6 +325,7 @@ python examples/ROLL_harbor_server_docker_enhence/tests/project_cleanup_unit_tes
 python examples/ROLL_harbor_server_docker_enhence/tests/image_cache_maintenance_unit_test.py
 python examples/ROLL_harbor_server_docker_enhence/tests/image_cache_runner_mock_test.py
 python examples/ROLL_harbor_server_docker_enhence/tests/phase_gate_unit_test.py
+python examples/ROLL_harbor_server_docker_enhence/tests/pure_rollout_smoke.py
 ```
 
 ## Deployment Configuration
@@ -335,10 +333,12 @@ python examples/ROLL_harbor_server_docker_enhence/tests/phase_gate_unit_test.py
 All addresses, paths and credentials must be supplied by the deployment. Do not
 hard-code them in source files or commit them to Git.
 
-The complete cross-host startup sequence, environment contract and health
-checks are documented in the [Chain Startup Guide](docs/DEPLOYMENT.md). The
-guide uses placeholders only; service startup and image admission are completed
-once before training and are not repeated in the rollout loop.
+The complete direct startup sequence, environment contract and health checks
+are documented in the [Direct Deployment Guide](docs/DEPLOYMENT.md). The
+optional disconnected-network profile is documented separately in the
+[Relay Deployment Guide](docs/RELAY_DEPLOYMENT.md). See the
+[direct-default implementation report](docs/Direct默认网络代码施工报告.md) for the
+code-level migration and validation evidence.
 
 ```bash
 # Common roots
@@ -348,32 +348,22 @@ export DATA_ROOT=/path/to/tasks
 export MODEL_ROOT=/path/to/models
 export CHECKPOINT_ROOT=/path/to/checkpoints
 
-# Rollout control plane
-export BRO_CONNECTIVITY_MODE=relay
-# Historical variable name: provide the relay base URL; RollClient appends /fetch.
-export BRO_TUNNEL_B_FETCH_URL="https://control-relay.example.invalid"
+# Direct control and callback planes
+export BRO_CONNECTIVITY_MODE=direct
+export BRO_ROLL_AGENT_ACCESS_MODE=direct_proxy
+export BRO_ROLL_ADDRS="https://roll-service.example.invalid"
+export BRO_ROLL_CONTROL_AUTH="${BRO_ROLL_CONTROL_AUTH:?inject at runtime}"
 
-# Model callback plane
-export BRO_ROLL_AGENT_ACCESS_MODE=relay_proxy
-export BRO_CALLBACK_RELAY_BASE_URL="http://${CALLBACK_RELAY_HOST}:8098"
-export BRO_CALLBACK_RELAY_REGISTER_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/register"
-export BRO_CALLBACK_RELAY_CLOSE_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/close"
-
-# ROLL endpoint
-export BRO_ROLL_ADDRS="http://${ROLL_HOST}:8001"
-
-# Secrets are injected by the runtime or secret manager
-export BRO_TUNNEL_RELAY_AUTH="${BRO_TUNNEL_RELAY_AUTH:-}"
-export BRO_CALLBACK_RELAY_AUTH="${BRO_CALLBACK_RELAY_AUTH:-}"
+# Process-local BroProxy advertised to the CPU ROLL host
+export BRO_PROXY_HOST=0.0.0.0
+export BRO_PROXY_PORT=0
+export BRO_PROXY_ADVERTISE_HOST="${BRO_PROXY_ADVERTISE_HOST:-}"
 ```
 
 Recommended service startup order:
 
 ```text
-control relay
-  -> durable callback relay
-  -> stateless A ingress
-  -> ROLL local proxy
+ROLL local proxy (direct backend)
   -> ROLL server
   -> mock smoke / rollout debug
   -> distributed training
@@ -510,7 +500,7 @@ checkpoints and task data are not part of the public repository.
 ## Security
 
 - Keep the ROLL local proxy bound to loopback by default.
-- Inject relay credentials through a secret manager or environment variables.
+- Inject control and relay credentials through a secret manager or environment variables.
 - Never commit model API keys, session keys, private URLs or Registry
   credentials.
 - Treat callback databases, outboxes, logs and trajectory dumps as sensitive.

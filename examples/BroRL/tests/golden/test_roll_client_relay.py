@@ -91,11 +91,13 @@ def test_unwrap_fetch_envelope_rejects_truncated_body():
         _unwrap_fetch_envelope({"status": 200, "body_b64": "e30=", "truncated": True})
 
 
-def test_relay_mode_requires_callback_base_unless_loopback():
+def test_relay_proxy_requires_callback_base_unless_loopback():
     from BroRL.config import BroConfig
 
     cfg = BroConfig(
         connectivity_mode="relay",
+        roll_agent_access_mode="relay_proxy",
+        roll_addrs=("http://roll",),
         tunnel_b_fetch_url="http://b",
         callback_relay_base_url="",
         callback_relay_register_url="http://b/v1/session/register",
@@ -105,6 +107,8 @@ def test_relay_mode_requires_callback_base_unless_loopback():
 
     cfg = BroConfig(
         connectivity_mode="relay",
+        roll_agent_access_mode="relay_proxy",
+        roll_addrs=("http://roll",),
         tunnel_b_fetch_url="http://b",
         callback_relay_base_url="http://b",
         callback_relay_register_url="",
@@ -114,12 +118,52 @@ def test_relay_mode_requires_callback_base_unless_loopback():
 
     cfg = BroConfig(
         connectivity_mode="relay",
+        roll_agent_access_mode="relay_proxy",
+        roll_addrs=("http://roll",),
         tunnel_b_fetch_url="http://b",
         callback_relay_base_url="",
         callback_relay_register_url="",
         relay_loopback_ok=True,
     )
     cfg.validate()
+
+
+def test_default_profile_is_direct_proxy(monkeypatch):
+    from BroRL.config import BroConfig
+
+    monkeypatch.delenv("BRO_CONNECTIVITY_MODE", raising=False)
+    monkeypatch.delenv("BRO_ROLL_AGENT_ACCESS_MODE", raising=False)
+    monkeypatch.delenv("BRO_TUNNEL_B_FETCH_URL", raising=False)
+    monkeypatch.delenv("BRO_CALLBACK_RELAY_BASE_URL", raising=False)
+    monkeypatch.delenv("BRO_CALLBACK_RELAY_REGISTER_URL", raising=False)
+    monkeypatch.setenv("BRO_ROLL_ADDRS", "http://roll.example.invalid")
+
+    cfg = BroConfig.from_env(None)
+
+    assert cfg.connectivity_mode == "direct"
+    assert cfg.roll_agent_access_mode == "direct_proxy"
+    assert cfg.roll_addrs == ("http://roll.example.invalid",)
+
+
+def test_control_and_callback_modes_are_independent():
+    from BroRL.config import BroConfig
+
+    relay_control_direct_callback = BroConfig(
+        connectivity_mode="relay",
+        roll_agent_access_mode="direct_proxy",
+        roll_addrs=("http://roll",),
+        tunnel_b_fetch_url="http://tunnel",
+    )
+    relay_control_direct_callback.validate()
+
+    direct_control_relay_callback = BroConfig(
+        connectivity_mode="direct",
+        roll_agent_access_mode="relay_proxy",
+        roll_addrs=("http://roll",),
+        callback_relay_base_url="http://callback",
+        callback_relay_register_url="http://callback/v1/session/register",
+    )
+    direct_control_relay_callback.validate()
 
 
 def test_proxy_advertise_host_ignores_slime_head_host(monkeypatch):
@@ -166,8 +210,9 @@ async def test_callback_relay_registers_full_key_and_contract_session_id():
 
     async with _serve(app) as relay_url:
         cfg = BroConfig(
-            connectivity_mode="relay",
-            tunnel_b_fetch_url="http://tunnel-b",
+            connectivity_mode="direct",
+            roll_agent_access_mode="relay_proxy",
+            roll_addrs=("http://roll",),
             callback_relay_base_url=relay_url,
             callback_relay_register_url=f"{relay_url}/v1/session/register",
             callback_relay_ttl_s=123.0,
@@ -234,6 +279,8 @@ async def test_roll_client_relay_control_requests_use_stable_idempotency_keys():
     async with _serve(app) as tunnel_url:
         cfg = BroConfig(
             connectivity_mode="relay",
+            roll_agent_access_mode="relay_proxy",
+            roll_addrs=("http://roll",),
             tunnel_b_fetch_url=tunnel_url,
             callback_relay_base_url="http://callback-b",
             callback_relay_register_url="http://callback-b/v1/session/register",
@@ -289,6 +336,8 @@ async def test_roll_client_retries_transient_tunnel_error_with_same_key():
     async with _serve(app) as tunnel_url:
         cfg = BroConfig(
             connectivity_mode="relay",
+            roll_agent_access_mode="relay_proxy",
+            roll_addrs=("http://roll",),
             tunnel_b_fetch_url=tunnel_url,
             callback_relay_base_url="http://callback-b",
             callback_relay_register_url="http://callback-b/v1/session/register",
@@ -329,6 +378,8 @@ async def test_roll_client_does_not_retry_worker_4xx():
     async with _serve(app) as tunnel_url:
         cfg = BroConfig(
             connectivity_mode="relay",
+            roll_agent_access_mode="relay_proxy",
+            roll_addrs=("http://roll",),
             tunnel_b_fetch_url=tunnel_url,
             callback_relay_base_url="http://callback-b",
             callback_relay_register_url="http://callback-b/v1/session/register",
@@ -347,3 +398,61 @@ async def test_roll_client_does_not_retry_worker_4xx():
             await client.start_rollout(handle, {"rollout_id": "rollout-4xx-1"})
 
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_roll_client_direct_control_retries_with_stable_keys_and_auth():
+    from BroRL.config import BroConfig
+
+    calls: list[tuple[str, str | None, str | None]] = []
+    start_attempts = 0
+    app = web.Application()
+
+    async def start(req: web.Request) -> web.Response:
+        nonlocal start_attempts
+        start_attempts += 1
+        calls.append(("start", req.headers.get("Idempotency-Key"), req.headers.get("Authorization")))
+        if start_attempts == 1:
+            return web.json_response({"error": "temporary"}, status=503)
+        return web.json_response({"status": "accepted"})
+
+    async def status(req: web.Request) -> web.Response:
+        calls.append(("status", req.headers.get("Idempotency-Key"), req.headers.get("Authorization")))
+        return web.json_response({"status": "running"})
+
+    async def cancel(req: web.Request) -> web.Response:
+        calls.append(("cancel", req.headers.get("Idempotency-Key"), req.headers.get("Authorization")))
+        return web.json_response({"status": "cancelled"})
+
+    app.router.add_post("/rollout/start", start)
+    app.router.add_get("/rollout/direct-1/status", status)
+    app.router.add_post("/rollout/direct-1/cancel", cancel)
+
+    async with _serve(app) as roll_url:
+        cfg = BroConfig(
+            connectivity_mode="direct",
+            roll_agent_access_mode="direct_proxy",
+            roll_addrs=(roll_url,),
+            roll_control_auth="control-secret",
+            tunnel_fetch_max_retries=2,
+            tunnel_fetch_retry_base_s=0,
+            tunnel_fetch_retry_max_s=0,
+        )
+        client = RollClient(cfg, proxy_root_url="http://bro-proxy:9000")
+        handle = RolloutHandle(
+            rollout_id="direct-1",
+            addr=roll_url,
+            status_url=f"{roll_url}/rollout/direct-1/status",
+            cancel_url=f"{roll_url}/rollout/direct-1/cancel",
+        )
+
+        assert await client.start_rollout(handle, {"rollout_id": "direct-1"}) == {"status": "accepted"}
+        assert await client.status(handle) == {"status": "running"}
+        assert await client.cancel(handle) is None
+
+    assert calls == [
+        ("start", "direct-1:start", "Bearer control-secret"),
+        ("start", "direct-1:start", "Bearer control-secret"),
+        ("status", "direct-1:status", "Bearer control-secret"),
+        ("cancel", "direct-1:cancel", "Bearer control-secret"),
+    ]

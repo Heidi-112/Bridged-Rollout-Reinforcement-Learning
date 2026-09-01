@@ -1,131 +1,75 @@
-# 链路启动指南
+# Direct 直连部署指南
 
-[English](DEPLOYMENT.md)
+[English](DEPLOYMENT.md) | [Relay 中转部署](RELAY_DEPLOYMENT_zh.md)
 
-本文公开可复现的启动工作流，不嵌入部署地址、文件路径、凭据或容量参数。所有占位符都必须
-替换为当前部署或密钥管理系统提供的值。下列服务应跨 rollout step 常驻运行，不能把这些
-启动命令放进训练热路径。
+Direct 是 BroRL 开源版本的默认连接方式。训练集群通过 HTTP 直接调用 ROLL 控制服务；CPU
+主机上的常驻 ROLL local proxy 则直接访问当前 Ray worker 承载的 BroProxyServer。默认
+部署不需要启动 tunnel、A ingress 或 callback relay。
 
-## 启动前准备
+```text
+BroRL RollClient  -> ROLL server                     控制下行
+ROLL Agent        -> ROLL local proxy -> BroProxy   模型请求上行
+ROLL server       -> local outbox -> BroProxy       终态结果上行
+```
 
-分配训练 GPU 前，应完成 Python 环境和全部重型资产准备。任务镜像必须提前构建和验收，
-固定 immutable digest，并在所有可调度 ROLL worker 上预拉取同一 digest。正式训练期间
-必须关闭在线 pull、build 和安装依赖的 fallback。
+ROLL local proxy 仍然是必要组件。它向 Agent 提供稳定 URL、拒绝 streaming、保持请求标识，
+并在短暂网络故障后持久化投递 `/rl/complete`。
 
-Callback 服务依赖 `aiohttp`；控制 relay 还依赖 `fastapi`、`uvicorn`、`httpx` 和
-`websockets`。这些依赖应在部署阶段安装到各自的常驻服务环境中。
+## 1. 网络前提
 
-以下变量由部署环境提供：
+训练前必须验证以下三条路由：
+
+1. 每个 BroRL/Ray worker 都能访问 CPU 侧 ROLL 控制地址。
+2. CPU ROLL 主机能访问每个可能执行 custom generate 的 Ray worker 所发布的 BroProxy 地址。
+3. Agent 或沙箱能访问 CPU 主机上面向 Agent 的 local proxy 地址。
+
+第二项要求覆盖实际 worker 节点，而不只是 Ray head。若 hostname 自动解析到了错误网卡，
+`BRO_PROXY_ADVERTISE_HOST` 必须设置为当前进程所在 worker 的可达地址。服务应位于可信网络，
+或通过严格的主机防火墙控制访问范围。
+
+模型、数据集、镜像构建、verifier 准入、immutable digest 固定和各 worker 预拉取必须在训练
+前完成，不能成为每条 rollout 的 fallback。
+
+## 2. 启动 ROLL local proxy
+
+在 CPU ROLL 主机执行：
 
 ```bash
 export BRORL_ROOT="/path/to/Bridged-Rollout-Reinforcement-Learning"
 export RUNTIME_ROOT="/path/to/runtime-state"
 
-export CONTROL_RELAY_BASE_URL="https://control-relay.example.invalid"
-export CONTROL_RELAY_HEALTH_URL="${CONTROL_RELAY_BASE_URL}/health"
-export CONTROL_RELAY_WS_URL="wss://control-relay.example.invalid/ws"
-
-export CALLBACK_RELAY_BASE_URL="https://callback-relay.example.invalid"
-export A_INGRESS_BASE_URL="https://model-ingress.example.invalid"
-export ROLL_SERVER_BASE_URL="https://roll-service.example.invalid"
-```
-
-`.example.invalid` 是文档保留域名，不能原样用于部署。
-
-## 1. 启动 rollout 控制 relay
-
-在控制 relay 主机执行：
-
-```bash
-cd "${BRORL_ROOT}/examples/BroRL/tunnel_ws"
-
-export B_HOST="${CONTROL_RELAY_BIND_HOST:?请设置控制 relay 监听地址}"
-export B_PORT="${CONTROL_RELAY_BIND_PORT:?请设置控制 relay 监听端口}"
-export B_DB_PATH="${RUNTIME_ROOT}/control-relay/relay.sqlite3"
-export PYTHON_BIN="${CONTROL_RELAY_PYTHON:?请设置控制 relay Python}"
-
-bash run_relay_b_server_v24.sh
-curl -fsS "${CONTROL_RELAY_HEALTH_URL}"
-```
-
-在 ROLL 主机启动常驻控制客户端。通过静默输入读取网关密钥，避免写入 shell history：
-
-```bash
-cd "${BRORL_ROOT}/examples/BroRL/tunnel_ws"
-
-export B_BASE="${CONTROL_RELAY_WS_URL}"
-read -rsp "Control-relay admission key: " API_KEY
-echo
-export API_KEY
-
-bash run_relay_a_client_v24.sh
-curl -fsS "${CONTROL_RELAY_HEALTH_URL}"
-```
-
-接收 rollout 流量前，health 响应应显示 WebSocket 客户端已经连接。
-
-## 2. 启动持久化 callback relay
-
-在 callback relay 主机执行：
-
-```bash
-cd "${BRORL_ROOT}/examples/forward_request/b_machine"
-
-export BRORL_B_BIND_HOST="${CALLBACK_RELAY_BIND_HOST:?请设置 callback relay 监听地址}"
-export BRORL_B_BIND_PORT="${CALLBACK_RELAY_BIND_PORT:?请设置 callback relay 监听端口}"
-export BRORL_B_DB_PATH="${RUNTIME_ROOT}/callback-relay/relay.sqlite3"
-
-bash run.sh
-curl -fsS "${CALLBACK_RELAY_BASE_URL}/healthz"
-```
-
-Relay 数据库和日志属于运行状态，可按部署策略备份，但不能提交到 Git。
-
-## 3. 启动无状态模型入口
-
-在外部可达的 ingress 主机执行：
-
-```bash
-cd "${BRORL_ROOT}/examples/forward_request/a_machine"
-
-export BRORL_A_BIND_HOST="${A_INGRESS_BIND_HOST:?请设置 ingress 监听地址}"
-export BRORL_A_BIND_PORT="${A_INGRESS_BIND_PORT:?请设置 ingress 监听端口}"
-export BRORL_B_INGRESS_BASE_URL="${CALLBACK_RELAY_BASE_URL}"
-read -rsp "A-to-B gateway admission key: " BRORL_B_INGRESS_API_KEY
-echo
-export BRORL_B_INGRESS_API_KEY
-
-bash run.sh
-curl -fsS "${A_INGRESS_BASE_URL}/healthz"
-```
-
-TLS 终止和准入认证应由部署网关实施；除非具备等价网络策略，不要直接暴露 callback relay。
-
-## 4. 启动 ROLL 本地代理
-
-在 ROLL 主机执行：
-
-```bash
 cd "${BRORL_ROOT}/examples/forward_request/roll_machine"
 
+export ROLL_PROXY_DEFAULT_BACKEND_MODE="direct"
 export ROLL_PROXY_BIND_HOST="127.0.0.1"
-export ROLL_PROXY_BIND_PORT="${ROLL_PROXY_PORT:?请设置本地代理端口}"
-export ROLL_CALLBACK_RELAY_BASE_URL="${A_INGRESS_BASE_URL}/brorl"
+export ROLL_PROXY_BIND_PORT="${ROLL_PROXY_PORT:?请设置 local proxy 端口}"
 export ROLL_PROXY_OUTBOX_DB="${RUNTIME_ROOT}/roll-proxy/complete-outbox.sqlite3"
+unset ROLL_CALLBACK_RELAY_BASE_URL
+unset ROLL_RELAY_SESSION_ID
 
 bash run.sh
 curl -fsS "http://127.0.0.1:${ROLL_PROXY_BIND_PORT}/healthz"
 ```
 
-本地代理应只监听 loopback。其 SQLite outbox 会持久化重试终态 `/rl/complete`；删除该文件
-可能丢失尚未送达的 completion。
+预期 health 字段包括：
 
-## 5. 启动 ROLL/Harbor 服务
+```json
+{
+  "status": "ok",
+  "default_backend_mode": "direct",
+  "relay_configured": false,
+  "configured_routes": 0,
+  "outbox_pending": 0
+}
+```
 
-该步骤假设 Harbor runtime 已安装，冻结的镜像 manifest 已通过离线 verifier 准入，且每个
-可调度 worker 都已预热 immutable image digest。
+SQLite 文件保存未完成终态投递所需的凭据。代码会以 `0600` 创建该文件；必须放在仓库外，
+且存在 pending row 时不能删除。
 
-在 ROLL 主机执行：
+## 3. 启动 ROLL/Harbor 服务
+
+ROLL server 访问 local proxy 的地址与 Agent 可见地址需要分开配置。Server 通常通过
+loopback 配置代理；容器内 Agent 则可能需要宿主机网关或私网地址。
 
 ```bash
 cd "${BRORL_ROOT}/examples/ROLL_harbor_server_docker_enhence"
@@ -133,63 +77,89 @@ cd "${BRORL_ROOT}/examples/ROLL_harbor_server_docker_enhence"
 export ROLL_PYTHON_BIN="${ROLL_HARBOR_PYTHON:?请设置 Harbor Python}"
 export ROLL_HOST="${ROLL_BIND_HOST:?请设置 ROLL 监听地址}"
 export ROLL_PORT="${ROLL_BIND_PORT:?请设置 ROLL 监听端口}"
-export ROLL_PUBLIC_BASE_URL="${ROLL_SERVER_BASE_URL}"
+export ROLL_PUBLIC_BASE_URL="${ROLL_PUBLIC_BASE_URL:?请设置 worker 可达的 ROLL URL}"
+
 export ROLL_LOCAL_PROXY_URL="http://127.0.0.1:${ROLL_PROXY_BIND_PORT}"
-export ROLL_AGENT_MODEL_BASE_URL="${ROLL_LOCAL_PROXY_URL}"
+export ROLL_AGENT_MODEL_BASE_URL="${AGENT_REACHABLE_PROXY_URL:?请设置 Agent 可达的 local proxy URL}"
 export ROLL_HARBOR_OUTPUT_DIR="${RUNTIME_ROOT}/roll-runs"
 export HARBOR_IMAGE_MANIFEST="${FROZEN_IMAGE_MANIFEST:?请设置 immutable image manifest}"
 export HARBOR_IMAGE_DELEGATE_RUN_CMD="${HARBOR_DELEGATE_CMD:?请设置已验收的 Harbor runner}"
 
+# 训练侧 BRO_ROLL_CONTROL_AUTH 必须注入相同值。
+read -rsp "ROLL control token: " ROLL_CONTROL_AUTH
+echo
+export ROLL_CONTROL_AUTH
+
 bash run.sh
-curl -fsS "${ROLL_SERVER_BASE_URL}/healthz"
-curl -fsS "${ROLL_SERVER_BASE_URL}/metadata"
+curl -fsS "${ROLL_PUBLIC_BASE_URL}/healthz"
+curl -fsS -H "Authorization: Bearer ${ROLL_CONTROL_AUTH}" \
+  "${ROLL_PUBLIC_BASE_URL}/metadata"
 ```
 
-训练前应确认服务可接收请求、容量使用为零、本地代理健康且镜像准入采用 fail-closed。该进程
-不能启用 pull-on-miss 或 build-on-miss。
+ROLL server 与 local proxy 必须跨所有 rollout step 常驻，不能按任务或训练 phase 重启。
 
-## 6. 验证完整链路
+## 4. 配置训练进程
 
-使用真实任务前先执行 mock callback 合约测试：
+提交 Ray job 时设置：
+
+```bash
+export BRO_CONNECTIVITY_MODE="direct"
+export BRO_ROLL_AGENT_ACCESS_MODE="direct_proxy"
+export BRO_ROLL_ADDRS="${ROLL_PUBLIC_BASE_URL}"
+export BRO_ROLL_CONTROL_AUTH="${ROLL_CONTROL_AUTH:?运行时注入}"
+
+export BRO_PROXY_HOST="0.0.0.0"
+export BRO_PROXY_PORT="0"
+# 只有 worker 本机 hostname 解析结果无法被 ROLL 访问时才显式设置。
+export BRO_PROXY_ADVERTISE_HOST="${BRO_PROXY_ADVERTISE_HOST:-}"
+
+unset BRO_TUNNEL_B_FETCH_URL
+unset BRO_TUNNEL_RELAY_AUTH
+unset BRO_CALLBACK_RELAY_BASE_URL
+unset BRO_CALLBACK_RELAY_REGISTER_URL
+unset BRO_CALLBACK_RELAY_CLOSE_URL
+unset BRO_CALLBACK_RELAY_AUTH
+```
+
+Job runtime env 中包含控制 token 和每条 rollout 的 session credential，提交阶段不能启用
+shell tracing。
+
+`BRO_PROXY_PORT=0` 表示每个 worker 进程首次初始化 BroProxyServer 时由操作系统分配一个
+空闲端口。Proxy 随进程常驻，不会按 rollout 扫描端口或重启服务。限制端口范围的部署必须在
+训练前完成 worker 端口策略准入。
+
+## 5. 一次性 direct smoke
+
+真实任务前先运行合约测试：
 
 ```bash
 cd "${BRORL_ROOT}"
-python -m pytest -q examples/forward_request/tests/test_mock_chain.py
+python -m pytest -q \
+  examples/BroRL/tests/golden/test_roll_client_relay.py \
+  examples/forward_request/tests/test_mock_chain.py
 ```
 
-真实部署按以下顺序验收：
+随后只执行一次已准入 rollout 生命周期，并确认：
 
 ```text
-控制 relay 健康且 WebSocket 已连接
-  -> callback relay 健康
-  -> A ingress 健康
-  -> ROLL local proxy 健康
-  -> ROLL metadata 正常且初始容量使用为零
-  -> 单条已准入 rollout 生命周期通过
-  -> 启动分布式训练
+direct /rollout/start 使用稳定幂等键成功受理
+  -> ROLL 将 local proxy 配置为 backend_mode=direct
+  -> Agent 请求到达 worker BroProxyServer
+  -> cleanup 完成
+  -> /rl/complete 写入本地 SQLite outbox
+  -> BroRL 确认终态
+  -> local proxy 回收 session route
 ```
 
-真实生命周期必须使用已准入 digest 覆盖 `allocate -> reset -> direct exec -> evaluate ->
-physical close`。这属于部署门禁，不能成为每个训练 step 的动作。
+这是部署门禁，不是 per-step 审计。准入后热路径只传稳定 URL、session ID 和内存状态。
 
-## 7. 向训练进程注入路由
+## 6. Relay 兼容模式
 
-在训练集群提交 job 时注入路由和凭据：
+隔离网络部署仍可显式设置：
 
 ```bash
 export BRO_CONNECTIVITY_MODE="relay"
-# 该变量历史名称虽含 FETCH，但这里必须是基础 URL；RollClient 会自行追加 /fetch。
-export BRO_TUNNEL_B_FETCH_URL="${CONTROL_RELAY_BASE_URL}"
-export BRO_ROLL_ADDRS="${ROLL_SERVER_BASE_URL}"
-
 export BRO_ROLL_AGENT_ACCESS_MODE="relay_proxy"
-export BRO_CALLBACK_RELAY_BASE_URL="${CALLBACK_RELAY_BASE_URL}"
-export BRO_CALLBACK_RELAY_REGISTER_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/register"
-export BRO_CALLBACK_RELAY_CLOSE_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/close"
-
-export BRO_TUNNEL_RELAY_AUTH="${BRO_TUNNEL_RELAY_AUTH:?运行时注入}"
-export BRO_CALLBACK_RELAY_AUTH="${BRO_CALLBACK_RELAY_AUTH:?运行时注入}"
 ```
 
-Job 提交阶段包含 relay 凭据，不能开启 shell tracing。只有在链路验收通过后才能启动训练，
-不得按 step 或 phase 重启这些常驻服务。
+两条中转链路见 [Relay 中转部署指南](RELAY_DEPLOYMENT_zh.md)。

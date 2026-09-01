@@ -1,142 +1,82 @@
-# Chain Startup Guide
+# Direct Deployment Guide
 
-[简体中文](DEPLOYMENT_zh.md)
+[简体中文](DEPLOYMENT_zh.md) | [Relay deployment](RELAY_DEPLOYMENT.md)
 
-This guide publishes the startup workflow without embedding deployment
-addresses, filesystem paths, credentials or capacity choices. Replace every
-placeholder with values from your deployment or secret manager. Keep all
-services resident across rollout steps; none of these commands belongs in the
-training hot path.
+Direct connectivity is the default public BroRL profile. The training cluster
+calls the ROLL control service over HTTP, while the long-lived ROLL local proxy
+calls the BroProxyServer hosted by the active Ray worker. No tunnel or callback
+relay process is required.
 
-## Before startup
+```text
+BroRL RollClient  -> ROLL server                     control
+ROLL Agent        -> ROLL local proxy -> BroProxy   model callback
+ROLL server       -> local outbox -> BroProxy       terminal result
+```
 
-Provision Python environments and all heavy assets before allocating training
-GPUs. In particular, build and admit task images, freeze immutable digests and
-pre-pull the same digest on every eligible ROLL worker. Runtime pull, build and
-package-install fallbacks must remain disabled during training.
+The local proxy remains mandatory. It supplies one stable agent-facing URL,
+rejects streaming, preserves request identity and durably delivers
+`/rl/complete` after transient failures.
 
-The callback services require `aiohttp`. The control relay additionally
-requires `fastapi`, `uvicorn`, `httpx` and `websockets`. Install these in the
-corresponding long-lived service environments before startup.
+## 1. Network requirements
 
-The examples below use these deployment-provided values:
+Before starting training, verify all three routes:
+
+1. Every BroRL/Ray worker can reach the CPU-side ROLL control URL.
+2. The CPU ROLL host can reach the advertised BroProxy address of every Ray
+   worker that may execute custom generate.
+3. The Agent or sandbox can reach the CPU host's agent-facing local-proxy URL.
+
+The second requirement applies to worker nodes, not only the Ray head node.
+`BRO_PROXY_ADVERTISE_HOST` must identify the process-local worker address when
+automatic hostname resolution selects the wrong interface. Keep the service on
+a trusted network or enforce a narrow host firewall policy.
+
+All model, dataset, image build, verifier admission, immutable digest freezing
+and worker pre-pull operations must finish before training. They are not
+per-rollout fallback actions.
+
+## 2. Start the ROLL local proxy
+
+On the CPU ROLL host:
 
 ```bash
 export BRORL_ROOT="/path/to/Bridged-Rollout-Reinforcement-Learning"
 export RUNTIME_ROOT="/path/to/runtime-state"
 
-export CONTROL_RELAY_BASE_URL="https://control-relay.example.invalid"
-export CONTROL_RELAY_HEALTH_URL="${CONTROL_RELAY_BASE_URL}/health"
-export CONTROL_RELAY_WS_URL="wss://control-relay.example.invalid/ws"
-
-export CALLBACK_RELAY_BASE_URL="https://callback-relay.example.invalid"
-export A_INGRESS_BASE_URL="https://model-ingress.example.invalid"
-export ROLL_SERVER_BASE_URL="https://roll-service.example.invalid"
-```
-
-The `.example.invalid` names are documentation placeholders and must not be
-used unchanged.
-
-## 1. Start the rollout-control relay
-
-On the control-relay host:
-
-```bash
-cd "${BRORL_ROOT}/examples/BroRL/tunnel_ws"
-
-export B_HOST="${CONTROL_RELAY_BIND_HOST:?set control-relay bind host}"
-export B_PORT="${CONTROL_RELAY_BIND_PORT:?set control-relay bind port}"
-export B_DB_PATH="${RUNTIME_ROOT}/control-relay/relay.sqlite3"
-export PYTHON_BIN="${CONTROL_RELAY_PYTHON:?set control-relay Python}"
-
-bash run_relay_b_server_v24.sh
-curl -fsS "${CONTROL_RELAY_HEALTH_URL}"
-```
-
-On the ROLL host, start the long-lived control client. Read the gateway key
-without placing it in shell history:
-
-```bash
-cd "${BRORL_ROOT}/examples/BroRL/tunnel_ws"
-
-export B_BASE="${CONTROL_RELAY_WS_URL}"
-read -rsp "Control-relay admission key: " API_KEY
-echo
-export API_KEY
-
-bash run_relay_a_client_v24.sh
-curl -fsS "${CONTROL_RELAY_HEALTH_URL}"
-```
-
-The health response should report an attached WebSocket client before rollout
-traffic is admitted.
-
-## 2. Start the durable callback relay
-
-On the callback-relay host:
-
-```bash
-cd "${BRORL_ROOT}/examples/forward_request/b_machine"
-
-export BRORL_B_BIND_HOST="${CALLBACK_RELAY_BIND_HOST:?set callback-relay bind host}"
-export BRORL_B_BIND_PORT="${CALLBACK_RELAY_BIND_PORT:?set callback-relay bind port}"
-export BRORL_B_DB_PATH="${RUNTIME_ROOT}/callback-relay/relay.sqlite3"
-
-bash run.sh
-curl -fsS "${CALLBACK_RELAY_BASE_URL}/healthz"
-```
-
-The relay database and logs are runtime state. Back them up according to the
-deployment policy, but never commit them to Git.
-
-## 3. Start the stateless model ingress
-
-On the externally reachable ingress host:
-
-```bash
-cd "${BRORL_ROOT}/examples/forward_request/a_machine"
-
-export BRORL_A_BIND_HOST="${A_INGRESS_BIND_HOST:?set ingress bind host}"
-export BRORL_A_BIND_PORT="${A_INGRESS_BIND_PORT:?set ingress bind port}"
-export BRORL_B_INGRESS_BASE_URL="${CALLBACK_RELAY_BASE_URL}"
-read -rsp "A-to-B gateway admission key: " BRORL_B_INGRESS_API_KEY
-echo
-export BRORL_B_INGRESS_API_KEY
-
-bash run.sh
-curl -fsS "${A_INGRESS_BASE_URL}/healthz"
-```
-
-Terminate TLS and enforce admission authentication in the deployment gateway.
-Do not expose the callback relay directly unless an equivalent network policy
-is in place.
-
-## 4. Start the ROLL local proxy
-
-On the ROLL host:
-
-```bash
 cd "${BRORL_ROOT}/examples/forward_request/roll_machine"
 
+export ROLL_PROXY_DEFAULT_BACKEND_MODE="direct"
 export ROLL_PROXY_BIND_HOST="127.0.0.1"
 export ROLL_PROXY_BIND_PORT="${ROLL_PROXY_PORT:?set local proxy port}"
-export ROLL_CALLBACK_RELAY_BASE_URL="${A_INGRESS_BASE_URL}/brorl"
 export ROLL_PROXY_OUTBOX_DB="${RUNTIME_ROOT}/roll-proxy/complete-outbox.sqlite3"
+unset ROLL_CALLBACK_RELAY_BASE_URL
+unset ROLL_RELAY_SESSION_ID
 
 bash run.sh
 curl -fsS "http://127.0.0.1:${ROLL_PROXY_BIND_PORT}/healthz"
 ```
 
-Keep the local proxy bound to loopback. Its SQLite outbox durably retries
-terminal `/rl/complete` delivery; deleting it can lose pending completions.
+Expected health fields include:
 
-## 5. Start the ROLL/Harbor service
+```json
+{
+  "status": "ok",
+  "default_backend_mode": "direct",
+  "relay_configured": false,
+  "configured_routes": 0,
+  "outbox_pending": 0
+}
+```
 
-This stage assumes the Harbor runtime is already installed, the frozen image
-manifest has passed offline verifier admission, and every eligible worker has
-the immutable image digest locally preheated.
+The SQLite file contains delivery credentials for pending completions. The
+implementation creates it with mode `0600`; keep it outside the repository and
+do not delete it while pending rows exist.
 
-On the ROLL host:
+## 3. Start the ROLL/Harbor service
+
+The server-facing local proxy URL and the Agent-facing URL are deliberately
+separate. The server normally configures the proxy over loopback. A container
+Agent may need a host-gateway or private-host address instead of loopback.
 
 ```bash
 cd "${BRORL_ROOT}/examples/ROLL_harbor_server_docker_enhence"
@@ -144,66 +84,93 @@ cd "${BRORL_ROOT}/examples/ROLL_harbor_server_docker_enhence"
 export ROLL_PYTHON_BIN="${ROLL_HARBOR_PYTHON:?set Harbor Python}"
 export ROLL_HOST="${ROLL_BIND_HOST:?set ROLL bind host}"
 export ROLL_PORT="${ROLL_BIND_PORT:?set ROLL bind port}"
-export ROLL_PUBLIC_BASE_URL="${ROLL_SERVER_BASE_URL}"
+export ROLL_PUBLIC_BASE_URL="${ROLL_PUBLIC_BASE_URL:?set worker-reachable ROLL URL}"
+
 export ROLL_LOCAL_PROXY_URL="http://127.0.0.1:${ROLL_PROXY_BIND_PORT}"
-export ROLL_AGENT_MODEL_BASE_URL="${ROLL_LOCAL_PROXY_URL}"
+export ROLL_AGENT_MODEL_BASE_URL="${AGENT_REACHABLE_PROXY_URL:?set Agent-reachable local proxy URL}"
 export ROLL_HARBOR_OUTPUT_DIR="${RUNTIME_ROOT}/roll-runs"
 export HARBOR_IMAGE_MANIFEST="${FROZEN_IMAGE_MANIFEST:?set immutable image manifest}"
 export HARBOR_IMAGE_DELEGATE_RUN_CMD="${HARBOR_DELEGATE_CMD:?set admitted Harbor runner}"
 
+# Inject the same value into BRO_ROLL_CONTROL_AUTH on the training side.
+read -rsp "ROLL control token: " ROLL_CONTROL_AUTH
+echo
+export ROLL_CONTROL_AUTH
+
 bash run.sh
-curl -fsS "${ROLL_SERVER_BASE_URL}/healthz"
-curl -fsS "${ROLL_SERVER_BASE_URL}/metadata"
+curl -fsS "${ROLL_PUBLIC_BASE_URL}/healthz"
+curl -fsS -H "Authorization: Bearer ${ROLL_CONTROL_AUTH}" \
+  "${ROLL_PUBLIC_BASE_URL}/metadata"
 ```
 
-Before training, verify that the service is accepting work, capacity usage is
-zero, the local proxy is healthy and image admission is fail-closed. Do not
-enable pull-on-miss or build-on-miss in this process.
+Keep the ROLL server and local proxy resident across all rollout steps. Do not
+restart either service for each task or training phase.
 
-## 6. Validate the complete chain
+## 4. Configure the training process
 
-Run the mock callback contract before using real tasks:
+At Ray job submission time:
+
+```bash
+export BRO_CONNECTIVITY_MODE="direct"
+export BRO_ROLL_AGENT_ACCESS_MODE="direct_proxy"
+export BRO_ROLL_ADDRS="${ROLL_PUBLIC_BASE_URL}"
+export BRO_ROLL_CONTROL_AUTH="${ROLL_CONTROL_AUTH:?inject at runtime}"
+
+export BRO_PROXY_HOST="0.0.0.0"
+export BRO_PROXY_PORT="0"
+# Set only when worker-local hostname resolution is not routable from ROLL.
+export BRO_PROXY_ADVERTISE_HOST="${BRO_PROXY_ADVERTISE_HOST:-}"
+
+unset BRO_TUNNEL_B_FETCH_URL
+unset BRO_TUNNEL_RELAY_AUTH
+unset BRO_CALLBACK_RELAY_BASE_URL
+unset BRO_CALLBACK_RELAY_REGISTER_URL
+unset BRO_CALLBACK_RELAY_CLOSE_URL
+unset BRO_CALLBACK_RELAY_AUTH
+```
+
+Do not enable shell tracing around runtime submission because the environment
+contains the control token and per-rollout session credentials.
+
+`BRO_PROXY_PORT=0` asks the operating system for a free port once when each
+worker process initializes its process-local BroProxyServer. The proxy remains
+resident; no port scan or service restart occurs per rollout. Deployments with
+restricted firewalls must provide an admitted worker port policy before
+training.
+
+## 5. One-time direct smoke
+
+Run the repository contract tests before a live task:
 
 ```bash
 cd "${BRORL_ROOT}"
-python -m pytest -q examples/forward_request/tests/test_mock_chain.py
+python -m pytest -q \
+  examples/BroRL/tests/golden/test_roll_client_relay.py \
+  examples/forward_request/tests/test_mock_chain.py
 ```
 
-For a live deployment, validate in this order:
+Then execute one admitted rollout lifecycle and verify:
 
 ```text
-control relay health and WebSocket attachment
-  -> callback relay health
-  -> A ingress health
-  -> ROLL local proxy health
-  -> ROLL metadata and zero initial capacity
-  -> one admitted rollout lifecycle
-  -> distributed training
+direct /rollout/start accepted with a stable idempotency key
+  -> ROLL configures local proxy backend_mode=direct
+  -> Agent request reaches the worker BroProxyServer
+  -> cleanup completes
+  -> /rl/complete enters the local SQLite outbox
+  -> BroRL acknowledges the terminal result
+  -> local proxy session route is released
 ```
 
-The live lifecycle check must cover `allocate -> reset -> direct exec ->
-evaluate -> physical close` using an admitted image digest. It is a deployment
-gate, not a per-step training action.
+This is a deployment gate, not a per-step audit. Once admitted, the hot path
+only passes stable URLs, session IDs and in-memory state.
 
-## 7. Export routes to the training process
+## 6. Relay compatibility
 
-On the training cluster, inject routes and credentials at job submission time:
+Disconnected deployments remain supported by explicitly setting:
 
 ```bash
 export BRO_CONNECTIVITY_MODE="relay"
-# Despite its historical name, this is the base URL. RollClient appends /fetch.
-export BRO_TUNNEL_B_FETCH_URL="${CONTROL_RELAY_BASE_URL}"
-export BRO_ROLL_ADDRS="${ROLL_SERVER_BASE_URL}"
-
 export BRO_ROLL_AGENT_ACCESS_MODE="relay_proxy"
-export BRO_CALLBACK_RELAY_BASE_URL="${CALLBACK_RELAY_BASE_URL}"
-export BRO_CALLBACK_RELAY_REGISTER_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/register"
-export BRO_CALLBACK_RELAY_CLOSE_URL="${BRO_CALLBACK_RELAY_BASE_URL}/v1/session/close"
-
-export BRO_TUNNEL_RELAY_AUTH="${BRO_TUNNEL_RELAY_AUTH:?inject at runtime}"
-export BRO_CALLBACK_RELAY_AUTH="${BRO_CALLBACK_RELAY_AUTH:?inject at runtime}"
 ```
 
-Do not enable shell tracing around job submission because the runtime
-environment contains relay credentials. Start training only after the chain is
-healthy; service startup must not be repeated per step or phase.
+See [Relay Deployment Guide](RELAY_DEPLOYMENT.md) for the two relay planes.
